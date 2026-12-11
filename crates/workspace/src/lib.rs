@@ -1,0 +1,27 @@
+//! Filesystem-facing project workspace services.
+//!
+//! The APIs in this crate are synchronous and intentionally runtime-agnostic. Applications should
+//! call filesystem and watcher methods from their async executor's blocking/background facility.
+
+mod filter;
+mod path;
+mod preview;
+mod project;
+mod settings;
+mod watcher;
+
+pub use filter::{
+    DEFAULT_HIDDEN_DIRECTORIES, FilterDecision, FilterEngine, FilterRule, FilterRuleError,
+    FilterSource, RelativeDirectoryPath, RuleAction, Visibility,
+};
+pub use path::{NormalizedPath, PathError};
+pub use preview::{
+    MAX_PREVIEW_BYTES, Preview, PreviewContent, PreviewError, PreviewMetadata,
+    PreviewUnavailableReason, load_preview,
+};
+pub use project::{DirectoryEntry, NodeKind, Project, ProjectError};
+pub use settings::{
+    ProjectSettings, RecoveryReason, SETTINGS_VERSION, SettingsError, SettingsLoad, SettingsStore,
+    WorkspaceSettings,
+};
+pub use watcher::{WatchBatch, WatchError, WatchSuppression, WorkspaceWatcher};

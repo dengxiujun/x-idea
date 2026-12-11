@@ -1,0 +1,15 @@
+[workspace]
+members = ["crates/app", "crates/workspace"]
+default-members = ["crates/app"]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+
+[workspace.dependencies]
+dirs = "6"
+ignore = "0.4.35"
+notify = "9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"

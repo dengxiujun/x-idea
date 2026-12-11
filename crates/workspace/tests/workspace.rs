@@ -1,0 +1,308 @@
+use std::fs;
+use tempfile::tempdir;
+use x_idea_workspace::{
+    FilterRule, MAX_PREVIEW_BYTES, NodeKind, NormalizedPath, PreviewContent,
+    PreviewUnavailableReason, Project, ProjectError, RecoveryReason, RelativeDirectoryPath,
+    RuleAction, SettingsStore, WorkspaceSettings, load_preview,
+};
+
+#[test]
+fn reads_only_direct_children_and_sorts_directories_first() {
+    let temp = tempdir().unwrap();
+    fs::create_dir(temp.path().join("z_dir")).unwrap();
+    fs::create_dir(temp.path().join("a_dir")).unwrap();
+    fs::write(temp.path().join("z_dir").join("nested.txt"), "nested").unwrap();
+    fs::write(temp.path().join("a_file.txt"), "a").unwrap();
+    fs::write(temp.path().join("z_file.txt"), "z").unwrap();
+    fs::create_dir(temp.path().join("target")).unwrap();
+
+    let project = Project::open(temp.path()).unwrap();
+    let entries = project.read_root_children().unwrap();
+    let names = entries
+        .iter()
+        .map(|entry| entry.name.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+
+    assert_eq!(names, ["a_dir", "z_dir", "a_file.txt", "z_file.txt"]);
+    assert_eq!(entries[0].kind, NodeKind::Directory);
+    assert_eq!(entries[1].kind, NodeKind::Directory);
+    assert!(!entries.iter().any(|entry| entry.name == "nested.txt"));
+
+    let nested = project.read_children(&entries[1].path).unwrap();
+    assert_eq!(nested.len(), 1);
+    assert_eq!(nested[0].name, "nested.txt");
+}
+
+#[test]
+fn filter_precedence_can_explicitly_show_gitignored_and_builtin_directories() {
+    let temp = tempdir().unwrap();
+    fs::write(temp.path().join(".gitignore"), "ignored/\n").unwrap();
+    fs::create_dir(temp.path().join("ignored")).unwrap();
+    fs::write(temp.path().join("ignored").join("visible.txt"), "shown").unwrap();
+    fs::create_dir(temp.path().join("target")).unwrap();
+
+    let defaults = Project::open(temp.path()).unwrap();
+    let default_names = names(defaults.read_root_children().unwrap());
+    assert!(!default_names.contains(&"ignored".to_owned()));
+    assert!(!default_names.contains(&"target".to_owned()));
+
+    let global_show = vec![FilterRule::new("ignored", RuleAction::Show).unwrap()];
+    let shown = Project::with_rules(temp.path(), global_show, Vec::new()).unwrap();
+    let shown_entries = shown.read_root_children().unwrap();
+    let ignored = shown_entries
+        .iter()
+        .find(|entry| entry.name == "ignored")
+        .unwrap();
+    assert_eq!(
+        names(shown.read_children(&ignored.path).unwrap()),
+        ["visible.txt"]
+    );
+
+    let global_show = vec![
+        FilterRule::new("ignored", RuleAction::Show).unwrap(),
+        FilterRule::new("target", RuleAction::Show).unwrap(),
+    ];
+    let project_hide = vec![FilterRule::new("target", RuleAction::Hide).unwrap()];
+    let hidden = Project::with_rules(temp.path(), global_show.clone(), project_hide).unwrap();
+    assert!(!names(hidden.read_root_children().unwrap()).contains(&"target".to_owned()));
+
+    let project_show_wins_tie = vec![
+        FilterRule::new("target", RuleAction::Hide).unwrap(),
+        FilterRule::new("target", RuleAction::Show).unwrap(),
+    ];
+    let visible = Project::with_rules(temp.path(), global_show, project_show_wins_tie).unwrap();
+    assert!(names(visible.read_root_children().unwrap()).contains(&"target".to_owned()));
+}
+
+#[test]
+fn filter_paths_and_directory_reads_reject_escape_attempts() {
+    assert!(RelativeDirectoryPath::parse("").is_err());
+    assert!(RelativeDirectoryPath::parse("../outside").is_err());
+    assert!(RelativeDirectoryPath::parse("safe/../../outside").is_err());
+    assert!(RelativeDirectoryPath::parse("/absolute").is_err());
+    assert!(RelativeDirectoryPath::parse(r"C:\absolute").is_err());
+    assert_eq!(
+        RelativeDirectoryPath::parse("./safe//nested")
+            .unwrap()
+            .as_str(),
+        "safe/nested"
+    );
+
+    let temp = tempdir().unwrap();
+    let project_root = temp.path().join("project");
+    let outside = temp.path().join("outside");
+    fs::create_dir(&project_root).unwrap();
+    fs::create_dir(&outside).unwrap();
+    let project = Project::open(&project_root).unwrap();
+
+    assert!(matches!(
+        project.read_children("../outside"),
+        Err(ProjectError::OutsideRoot(_))
+    ));
+    assert!(matches!(
+        project.read_children(&outside),
+        Err(ProjectError::OutsideRoot(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinks_are_visible_but_never_traversed() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempdir().unwrap();
+    fs::create_dir(temp.path().join("real")).unwrap();
+    symlink(temp.path().join("real"), temp.path().join("linked")).unwrap();
+    let project = Project::open(temp.path()).unwrap();
+    let entries = project.read_root_children().unwrap();
+    let linked = entries.iter().find(|entry| entry.name == "linked").unwrap();
+    assert_eq!(linked.kind, NodeKind::Symlink);
+    assert!(!linked.is_expandable());
+    assert!(matches!(
+        project.read_children(&linked.path),
+        Err(ProjectError::SymlinkTraversal(_))
+    ));
+}
+
+#[test]
+fn preview_enforces_limit_and_detects_bom_binary_and_invalid_utf8() {
+    let temp = tempdir().unwrap();
+
+    let bom = temp.path().join("bom.txt");
+    fs::write(&bom, [0xef, 0xbb, 0xbf, b'h', b'i']).unwrap();
+    assert_eq!(
+        load_preview(&bom).unwrap().content,
+        PreviewContent::Text {
+            text: "hi".to_owned(),
+            had_bom: true,
+        }
+    );
+
+    let at_limit = temp.path().join("at-limit.txt");
+    fs::write(&at_limit, vec![b'a'; MAX_PREVIEW_BYTES as usize]).unwrap();
+    assert!(matches!(
+        load_preview(&at_limit).unwrap().content,
+        PreviewContent::Text { .. }
+    ));
+
+    let too_large = temp.path().join("too-large.txt");
+    fs::write(&too_large, vec![b'a'; MAX_PREVIEW_BYTES as usize + 1]).unwrap();
+    assert!(matches!(
+        load_preview(&too_large).unwrap().content,
+        PreviewContent::Unavailable(PreviewUnavailableReason::TooLarge { .. })
+    ));
+
+    let binary = temp.path().join("binary.dat");
+    fs::write(&binary, b"abc\0def").unwrap();
+    assert_eq!(
+        load_preview(&binary).unwrap().content,
+        PreviewContent::Unavailable(PreviewUnavailableReason::Binary)
+    );
+
+    let invalid = temp.path().join("invalid.txt");
+    fs::write(&invalid, [0xff, 0xfe, 0x41]).unwrap();
+    assert_eq!(
+        load_preview(&invalid).unwrap().content,
+        PreviewContent::Unavailable(PreviewUnavailableReason::UnsupportedEncoding)
+    );
+}
+
+#[test]
+fn settings_persist_by_normalized_project_path_and_recover_corrupt_json() {
+    let temp = tempdir().unwrap();
+    let project_dir = temp.path().join("project");
+    fs::create_dir(&project_dir).unwrap();
+    let normalized = NormalizedPath::canonicalize_directory(&project_dir).unwrap();
+    let settings_path = temp.path().join("data").join("workspace-settings.json");
+    let store = SettingsStore::new(&settings_path);
+
+    let mut settings = WorkspaceSettings::default();
+    settings.global_rules = vec![FilterRule::new("global-cache", RuleAction::Hide).unwrap()];
+    settings.set_project_rules(
+        &normalized,
+        vec![FilterRule::new("target", RuleAction::Show).unwrap()],
+    );
+    store.save(&settings).unwrap();
+    store.save(&settings).unwrap();
+
+    let loaded = store.load().unwrap();
+    assert_eq!(loaded.settings, settings);
+    assert_eq!(
+        loaded.settings.project(&normalized).unwrap().rules[0].action,
+        RuleAction::Show
+    );
+    assert!(loaded.recovered_backup.is_none());
+    assert!(
+        fs::read_dir(settings_path.parent().unwrap())
+            .unwrap()
+            .all(|entry| !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".tmp-"))
+    );
+
+    fs::write(&settings_path, b"{ definitely not json").unwrap();
+    let recovered = store.load().unwrap();
+    assert_eq!(recovered.settings, WorkspaceSettings::default());
+    assert!(matches!(
+        recovered.recovery_reason,
+        Some(RecoveryReason::Corrupt(_))
+    ));
+    let backup = recovered.recovered_backup.unwrap();
+    assert_eq!(fs::read(backup).unwrap(), b"{ definitely not json");
+    assert!(!settings_path.exists());
+}
+
+fn names(entries: Vec<x_idea_workspace::DirectoryEntry>) -> Vec<String> {
+    entries
+        .into_iter()
+        .map(|entry| entry.name.to_string_lossy().into_owned())
+        .collect()
+}
+
+#[test]
+fn refresh_filters_reloads_edited_gitignore_without_reopening() {
+    let temp = tempdir().unwrap();
+    fs::write(temp.path().join(".gitignore"), "").unwrap();
+    fs::create_dir(temp.path().join("generated")).unwrap();
+    fs::write(temp.path().join("generated").join("a.txt"), "a").unwrap();
+
+    let project = Project::open(temp.path()).unwrap();
+    let before = names(project.read_root_children().unwrap());
+    assert!(before.contains(&"generated".to_owned()), "{before:?}");
+
+    fs::write(temp.path().join(".gitignore"), "generated/\n").unwrap();
+    project.refresh_filters().unwrap();
+
+    let after = names(project.read_root_children().unwrap());
+    assert!(!after.contains(&"generated".to_owned()), "{after:?}");
+}
+
+#[test]
+fn watcher_coalesces_changes_and_ignores_read_only_access() {
+    use std::time::Duration;
+    use x_idea_workspace::WorkspaceWatcher;
+
+    let temp = tempdir().unwrap();
+    fs::create_dir(temp.path().join("src")).unwrap();
+    fs::write(temp.path().join("src").join("main.java"), "class A {}").unwrap();
+    let watcher = WorkspaceWatcher::start(temp.path()).unwrap();
+
+    // Drain any events produced while the watch was being installed.
+    while watcher
+        .collect_changes(Duration::from_millis(200), Duration::from_millis(150))
+        .unwrap()
+        .is_some()
+    {}
+
+    // Reading the project must not be reported as a change.
+    let suppression = watcher.suppression();
+    let project = Project::open(temp.path()).unwrap();
+    let entries = project.read_root_children().unwrap();
+    suppression.suppress(
+        std::iter::once(entries[0].path.clone()),
+        Duration::from_secs(2),
+    );
+    project.read_children(&entries[0].path).unwrap();
+    assert_eq!(entries.len(), 1);
+    let read_batch = watcher
+        .collect_changes(Duration::from_millis(400), Duration::from_millis(150))
+        .unwrap();
+    assert!(
+        read_batch.is_none(),
+        "read-only access reported: {read_batch:?}"
+    );
+
+    fs::write(temp.path().join("a.txt"), "a").unwrap();
+    fs::write(temp.path().join("b.txt"), "b").unwrap();
+    let batch = watcher
+        .collect_changes(Duration::from_secs(5), Duration::from_millis(150))
+        .unwrap()
+        .expect("expected a change batch");
+    let paths = batch
+        .paths
+        .iter()
+        .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    assert!(paths.contains(&"a.txt".to_owned()), "{paths:?}");
+    assert!(paths.contains(&"b.txt".to_owned()), "{paths:?}");
+}
+
+#[test]
+fn canonicalized_selection_matches_the_project_root() {
+    let temp = tempdir().unwrap();
+    fs::create_dir(temp.path().join("sub")).unwrap();
+    let project = Project::open(temp.path()).unwrap();
+    let root = project.root().as_path().to_path_buf();
+
+    // A picker may hand back a path in a different textual form than the stored root.
+    let picked = root.join("sub").join("..").join("sub");
+    let canonical = NormalizedPath::canonicalize_directory(&picked).unwrap();
+    let relative = canonical
+        .as_path()
+        .strip_prefix(&root)
+        .expect("canonical selection must be inside the canonical root");
+
+    assert_eq!(relative, std::path::Path::new("sub"));
+}
