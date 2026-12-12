@@ -1,6 +1,10 @@
 # X IDEA
 
-Rust + [gpui-kit](https://github.com/longbridge/gpui-kit) 桌面 IDE 原型。当前可启动工作台，并能**打开本地项目目录**：按需加载的文件树、可配置的隐藏/显示规则、跟随外部磁盘变化的刷新，以及明确标注的只读文件预览。尚不支持编辑文件、Git、构建或 Java 语义分析；这些模块目前只有规格文档。
+Rust + [gpui-kit](https://github.com/longbridge/gpui-kit) 桌面 IDE 原型。当前可启动 IDEA New UI 风格工作台，并能**打开本地项目目录**：按需加载的文件树、可配置的隐藏/显示规则、跟随外部磁盘变化的刷新，以及可复用、可关闭的只读文件预览标签。
+
+工作台提供跟随系统、浅色和深色主题（默认跟随系统）、可拖动调整并持久化的 Project/底部面板尺寸，以及 Windows 自绘窗口三键；macOS 与 Linux 保留系统窗口装饰。底部 Problems/Build/Terminal 默认收起，未实现的 Git、构建、运行、搜索、AI 与 Java 语义入口保持禁用或明确说明。每次启动都是空工作台，不恢复上次项目。
+
+尚不支持编辑文件、真实 Git/构建/终端操作或 Java 语义分析；这些模块目前只有规格文档。
 
 ## 开发
 
@@ -10,6 +14,8 @@ Rust + [gpui-kit](https://github.com/longbridge/gpui-kit) 桌面 IDE 原型。�
 cargo run -p x-idea --locked
 cargo fmt --all -- --check
 cargo check --workspace --all-targets --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 ```
 
 Windows、macOS 和 Linux 均由 [Rust CI](.github/workflows/rust.yml) 做编译检查。构建通过不等于已完成 GUI 实机启动验证。
