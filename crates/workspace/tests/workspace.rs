@@ -586,9 +586,11 @@ fn watcher_coalesces_changes_and_ignores_read_only_access() {
     fs::write(temp.path().join("src").join("main.java"), "class A {}").unwrap();
     let watcher = WorkspaceWatcher::start(temp.path()).unwrap();
 
-    // Drain any events produced while the watch was being installed.
+    // macOS replays the events that happened just before the stream started, so its own
+    // fixtures can arrive after the watch is installed. Drain until the watcher has been quiet
+    // for a full second instead of assuming a fixed delay is enough.
     while watcher
-        .collect_changes(Duration::from_millis(200), Duration::from_millis(150))
+        .collect_changes(Duration::from_secs(1), Duration::from_millis(150))
         .unwrap()
         .is_some()
     {}
@@ -604,7 +606,7 @@ fn watcher_coalesces_changes_and_ignores_read_only_access() {
     project.read_children(&entries[0].path).unwrap();
     assert_eq!(entries.len(), 1);
     let read_batch = watcher
-        .collect_changes(Duration::from_millis(400), Duration::from_millis(150))
+        .collect_changes(Duration::from_millis(800), Duration::from_millis(150))
         .unwrap();
     assert!(
         read_batch.is_none(),

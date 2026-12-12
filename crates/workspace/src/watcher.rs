@@ -1,4 +1,5 @@
 use crate::path::{NormalizedPath, PathError, normalize_lexically};
+use notify::event::ModifyKind;
 use notify::{Config, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -106,7 +107,7 @@ impl WorkspaceWatcher {
             move |result: Result<notify::Event, notify::Error>| {
                 let raw = match result {
                     Ok(event) => {
-                        if matches!(event.kind, EventKind::Access(_)) {
+                        if !is_structural_change(&event.kind) {
                             return;
                         }
                         let had_no_paths = event.paths.is_empty();
@@ -218,6 +219,22 @@ pub enum WatchError {
     Disconnected,
 }
 
+/// Only structural changes belong in the tree: creating, removing, renaming and writing
+/// content. Reads and pure metadata updates (access time, extended attributes, permissions)
+/// reach us on macOS as `Modify(Metadata(..))` because the platform reports them through the
+/// same channel, and reporting them would make every directory read look like a change.
+fn is_structural_change(kind: &EventKind) -> bool {
+    match kind {
+        EventKind::Access(_) => false,
+        EventKind::Modify(ModifyKind::Metadata(_)) => false,
+        EventKind::Modify(ModifyKind::Data(_)) => true,
+        EventKind::Modify(ModifyKind::Name(_)) => true,
+        EventKind::Modify(_) => true,
+        EventKind::Create(_) | EventKind::Remove(_) => true,
+        _ => true,
+    }
+}
+
 impl fmt::Display for WatchError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -235,5 +252,33 @@ impl std::error::Error for WatchError {
             Self::Notify(error) => Some(error),
             Self::Disconnected => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_structural_change;
+    use notify::EventKind;
+    use notify::event::{AccessKind, CreateKind, DataChange, MetadataKind, ModifyKind, RemoveKind};
+
+    #[test]
+    fn only_structural_changes_are_reported() {
+        assert!(is_structural_change(&EventKind::Create(CreateKind::File)));
+        assert!(is_structural_change(&EventKind::Remove(RemoveKind::File)));
+        assert!(is_structural_change(&EventKind::Modify(ModifyKind::Data(
+            DataChange::Content
+        ))));
+        assert!(is_structural_change(&EventKind::Modify(ModifyKind::Name(
+            notify::event::RenameMode::Any
+        ))));
+
+        // Reads and metadata updates must never reach the tree as changes.
+        assert!(!is_structural_change(&EventKind::Access(AccessKind::Read)));
+        assert!(!is_structural_change(&EventKind::Modify(
+            ModifyKind::Metadata(MetadataKind::AccessTime)
+        )));
+        assert!(!is_structural_change(&EventKind::Modify(
+            ModifyKind::Metadata(MetadataKind::Extended)
+        )));
     }
 }
