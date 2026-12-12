@@ -8211,6 +8211,7 @@ version = "0.1.0"
 dependencies = [
  "gpui-kit",
  "smol",
+ "tempfile",
  "x-idea-workspace",
 ]
 
@@ -8223,7 +8224,6 @@ dependencies = [
  "ignore",
  "notify",
  "serde",
- "serde_json",
  "tempfile",
  "toml 0.8.23",
 ]

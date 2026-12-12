@@ -94,7 +94,12 @@ fn glob_rules_are_root_anchored_ordered_and_project_scoped() {
         .into_iter()
         .find(|entry| entry.name == "build")
         .unwrap();
-    let reports = project.read_children(build.path).unwrap().into_iter().next().unwrap();
+    let reports = project
+        .read_children(build.path)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
     assert!(names(project.read_children(reports.path).unwrap()).contains(&"a.log".to_owned()));
     assert!(!names(project.read_root_children().unwrap()).contains(&".x-idea".to_owned()));
     assert!(RelativeDirectoryPath::parse("foo**bar").is_err());
@@ -210,9 +215,12 @@ fn settings_persist_as_toml_and_project_settings_are_separate() {
     let mut settings = WorkspaceSettings::default();
     settings.global_rules = vec![FilterRule::new("global-cache", RuleAction::Hide).unwrap()];
     let project_settings = x_idea_workspace::ProjectSettings {
+        version: x_idea_workspace::SETTINGS_VERSION,
         rules: vec![FilterRule::new("target", RuleAction::Show).unwrap()],
     };
     store.save(&settings).unwrap();
+    store.save(&settings).unwrap();
+    project_store.save(&project_settings).unwrap();
     project_store.save(&project_settings).unwrap();
 
     let loaded = store.load().unwrap();
@@ -239,6 +247,43 @@ fn settings_persist_as_toml_and_project_settings_are_separate() {
     let backup = recovered.recovered_backup.unwrap();
     assert_eq!(fs::read(backup).unwrap(), b"version = [");
     assert!(!settings_path.exists());
+}
+
+#[test]
+fn corrupt_non_utf8_and_unsupported_versions_recover_with_backup() {
+    let temp = tempdir().unwrap();
+    let settings_path = temp.path().join("settings.toml");
+    let store = SettingsStore::new(&settings_path);
+
+    fs::write(&settings_path, [0xff, 0xfe, 0x00]).unwrap();
+    let recovered = store.load().unwrap();
+    assert_eq!(recovered.settings, WorkspaceSettings::default());
+    assert!(matches!(
+        recovered.recovery_reason,
+        Some(RecoveryReason::Corrupt(_))
+    ));
+    let backup = recovered.recovered_backup.unwrap();
+    assert_eq!(fs::read(&backup).unwrap(), [0xff, 0xfe, 0x00]);
+    assert!(!settings_path.exists());
+
+    fs::write(&settings_path, b"version = 99\nglobal_rules = []\n").unwrap();
+    let recovered = store.load().unwrap();
+    assert_eq!(
+        recovered.recovery_reason,
+        Some(RecoveryReason::UnsupportedVersion(99))
+    );
+    assert!(recovered.recovered_backup.is_some());
+
+    let project_path = temp.path().join("project-settings.toml");
+    let project_store = x_idea_workspace::ProjectSettingsStore::new(&project_path);
+    fs::write(&project_path, b"version = 42\nrules = []\n").unwrap();
+    let recovered = project_store.load().unwrap();
+    assert_eq!(
+        recovered.recovery_reason,
+        Some(RecoveryReason::UnsupportedVersion(42))
+    );
+    assert!(recovered.recovered_backup.is_some());
+    assert!(!project_path.exists());
 }
 
 fn names(entries: Vec<x_idea_workspace::DirectoryEntry>) -> Vec<String> {

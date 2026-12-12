@@ -1,4 +1,5 @@
 mod file_icons;
+mod git_settings;
 mod layout;
 mod preview_tabs;
 mod theme;

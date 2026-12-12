@@ -17,8 +17,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use x_idea_workspace::{
     DirectoryEntry, FilterRule, NodeKind, NormalizedPath, Preview, PreviewContent, PreviewMetadata,
-    PreviewUnavailableReason, Project, ProjectSettings, ProjectSettingsStore, RuleAction, SettingsStore, ThemePreference, WatchBatch,
-    WatchSuppression, WorkspaceSettings, WorkspaceWatcher, load_preview,
+    PreviewUnavailableReason, Project, ProjectSettings, ProjectSettingsStore, RuleAction,
+    SettingsStore, ThemePreference, WatchBatch, WatchSuppression, WorkspaceSettings,
+    WorkspaceWatcher, load_preview,
 };
 
 pub struct Workbench {
@@ -150,6 +151,14 @@ impl Workbench {
 
         let theme_kind = resolve_theme(settings.ui.theme, window.appearance());
         sync_scrollbar_theme(cx, theme_kind);
+        if let Some(store) = settings_store.clone() {
+            // Only the exact legacy X IDEA path is removed; settings are not imported from it.
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = store.remove_legacy_json();
+                })
+                .detach();
+        }
         let appearance_subscription =
             cx.observe_window_appearance(window, |workbench, window, cx| {
                 if workbench.settings.ui.theme == ThemePreference::System {
@@ -297,7 +306,15 @@ impl Workbench {
                     .read_root_children()
                     .map_err(|error| error.to_string())?;
             }
-            Ok::<_, String>((project, root, branch, children, watcher, project_settings_store, project_settings))
+            Ok::<_, String>((
+                project,
+                root,
+                branch,
+                children,
+                watcher,
+                project_settings_store,
+                project_settings,
+            ))
         });
 
         cx.spawn(async move |this, cx| {
@@ -307,7 +324,15 @@ impl Workbench {
                     return;
                 }
                 match result {
-                    Ok((project, root, branch, root_children, watcher, project_settings_store, project_settings)) => {
+                    Ok((
+                        project,
+                        root,
+                        branch,
+                        root_children,
+                        watcher,
+                        project_settings_store,
+                        project_settings,
+                    )) => {
                         let name = path
                             .file_name()
                             .map(|name| name.to_string_lossy().into_owned())
@@ -833,11 +858,25 @@ impl Workbench {
             self.settings_note = Some("当前项目配置位置不可用；项目规则未保存。".to_owned());
             return;
         };
+        let Some(root) = self.project.as_ref().map(|project| project.root.clone()) else {
+            self.settings_note = Some("未打开项目；项目规则未保存。".to_owned());
+            return;
+        };
         let project_settings = self.project_settings.clone();
         cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async move {
-                store.save(&project_settings).map_err(|error| error.to_string())
-            }).await;
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    // Git metadata stays with the Git coordination boundary: the project TOML is
+                    // only written after `.x-idea/` is confirmed excluded from the repository.
+                    match crate::git_settings::ensure_project_settings_excluded(&root) {
+                        Ok(_) => store
+                            .save(&project_settings)
+                            .map_err(|error| error.to_string()),
+                        Err(error) => Err(format!("无法确保 .x-idea/ 不被提交：{error}")),
+                    }
+                })
+                .await;
             let _ = this.update(cx, |workbench, cx| {
                 workbench.settings_note = Some(match result {
                     Ok(()) => "项目规则已保存。".to_owned(),
@@ -845,7 +884,8 @@ impl Workbench {
                 });
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
     }
 
     /// Writes settings on the background executor and reports the outcome in the settings panel,
@@ -1431,15 +1471,17 @@ impl Workbench {
                             .px_3()
                             .border_t_1()
                             .border_color(rgb(theme.border))
-                            .child(action_button("确定", "确定", theme).on_click(cx.listener(
-                                |this, _, _, cx| this.apply_settings(true, cx),
-                            )))
-                            .child(action_button("取消", "取消", theme).on_click(cx.listener(
-                                |this, _, _, cx| this.cancel_settings(cx),
-                            )))
-                            .child(action_button("应用", "应用", theme).on_click(cx.listener(
-                                |this, _, _, cx| this.apply_settings(false, cx),
-                            ))),
+                            .child(action_button("确定", "确定", theme).on_click(
+                                cx.listener(|this, _, _, cx| this.apply_settings(true, cx)),
+                            ))
+                            .child(
+                                action_button("取消", "取消", theme).on_click(
+                                    cx.listener(|this, _, _, cx| this.cancel_settings(cx)),
+                                ),
+                            )
+                            .child(action_button("应用", "应用", theme).on_click(
+                                cx.listener(|this, _, _, cx| this.apply_settings(false, cx)),
+                            )),
                     ),
             )
             .into_any_element()
@@ -1746,7 +1788,9 @@ impl Render for Workbench {
             .child(div().flex_1().overflow_hidden().child(vertical))
             .child(self.render_bottom_buttons(cx))
             .child(self.render_status_bar())
-            .when(self.settings_open, |root| root.child(self.render_settings(cx)))
+            .when(self.settings_open, |root| {
+                root.child(self.render_settings(cx))
+            })
     }
 }
 
