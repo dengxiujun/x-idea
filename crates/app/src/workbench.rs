@@ -121,6 +121,8 @@ pub struct Workbench {
     preview: PreviewView,
     bottom_tool: Option<BottomTool>,
     menu_open: bool,
+    #[cfg(target_os = "windows")]
+    open_menu: Option<MainMenu>,
     alt_pressed: bool,
     settings_store: Option<SettingsStore>,
     project_settings_store: Option<ProjectSettingsStore>,
@@ -383,6 +385,8 @@ impl Workbench {
             preview: PreviewView::Empty,
             bottom_tool: None,
             menu_open: false,
+            #[cfg(target_os = "windows")]
+            open_menu: None,
             alt_pressed: false,
             settings_store,
             project_settings_store: None,
@@ -1292,6 +1296,14 @@ impl Workbench {
 
     fn toggle_menu(&mut self, cx: &mut Context<Self>) {
         self.menu_open = !self.menu_open;
+        #[cfg(target_os = "windows")]
+        {
+            self.open_menu = if self.menu_open {
+                Some(MainMenu::File)
+            } else {
+                None
+            };
+        }
         cx.notify();
     }
 
@@ -1321,6 +1333,12 @@ impl Workbench {
         }
         if event.keystroke.key == "escape" && self.gear_menu_open && !self.settings_open {
             self.gear_menu_open = false;
+            cx.notify();
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        if event.keystroke.key == "escape" && self.open_menu.is_some() {
+            self.open_menu = None;
             cx.notify();
             return;
         }
@@ -1628,7 +1646,7 @@ impl Workbench {
             .text_color(rgb(theme.disabled))
             .child("未配置运行项");
 
-        div()
+        let normal_header = div()
             .flex()
             .items_center()
             .gap_1()
@@ -1660,13 +1678,38 @@ impl Workbench {
                     },
                 )),
             )
-            .child(window_buttons(theme))
+            .child(window_buttons(theme));
+
+        #[cfg(target_os = "windows")]
+        {
+            if self.menu_open {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .h(px(40.))
+                    .px_1()
+                    .bg(rgb(theme.background))
+                    .border_b_1()
+                    .border_color(rgb(theme.border))
+                    .text_color(rgb(theme.text))
+                    .child(self.render_menu_items(cx))
+                    .child(titlebar_drag_region())
+                    .child(window_buttons(theme))
+            } else {
+                normal_header
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            normal_header
+        }
     }
 
+    #[cfg(not(target_os = "windows"))]
     fn render_classic_menu(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme();
-        // macOS keeps these menus in the system menu bar instead of the window.
-        if !self.menu_open || cfg!(target_os = "macos") {
+        if !self.menu_open {
             return div().into_any_element();
         }
         let disabled = [
@@ -1725,6 +1768,141 @@ impl Workbench {
                     .text_color(rgb(theme.disabled))
                     .child(label)
             }))
+            .into_any_element()
+    }
+
+    #[cfg(target_os = "windows")]
+    fn render_menu_items(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut items = Vec::new();
+        for menu in MainMenu::ALL {
+            items.push(self.render_menu_item(menu, cx));
+        }
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .children(items)
+            .into_any_element()
+    }
+
+    #[cfg(target_os = "windows")]
+    fn render_menu_item(&self, menu: MainMenu, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme();
+        let active = self.open_menu == Some(menu);
+        div()
+            .id(menu.label())
+            .h(px(28.))
+            .w(px(MENU_ITEM_W))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_sm()
+            .text_color(rgb(if active { theme.accent } else { theme.text_dim }))
+            .when(active, |item| item.bg(rgb(theme.accent_soft)))
+            .hover(move |item| item.bg(rgb(theme.hover)))
+            .cursor_pointer()
+            .child(menu.label())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_menu = if this.open_menu == Some(menu) {
+                    None
+                } else {
+                    Some(menu)
+                };
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    #[cfg(target_os = "windows")]
+    fn render_menu_dropdown(&self, menu: MainMenu, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme();
+        let project_open = self.project.is_some();
+        let left = px(MENU_BAR_LEFT + menu.index() as f32 * (MENU_ITEM_W + MENU_ITEM_GAP));
+        let mut items: Vec<AnyElement> = Vec::new();
+        match menu {
+            MainMenu::File => {
+                items.push(
+                    menu_action("menu-open-project", "打开项目…", Some("Ctrl+O"), theme)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_menu = None;
+                            this.menu_open = false;
+                            this.open_project(cx);
+                        }))
+                        .into_any_element(),
+                );
+                items.push(if project_open {
+                    menu_action("menu-close-project", "关闭项目", None, theme)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_menu = None;
+                            this.menu_open = false;
+                            this.close_project(window, cx);
+                        }))
+                        .into_any_element()
+                } else {
+                    menu_disabled("关闭项目", theme).into_any_element()
+                });
+            }
+            MainMenu::Edit => {
+                for label in ["撤销", "重做"] {
+                    items.push(menu_placeholder(label, theme).into_any_element());
+                }
+                items.push(menu_separator(theme).into_any_element());
+                for label in ["剪切", "复制", "粘贴", "全选"] {
+                    items.push(menu_placeholder(label, theme).into_any_element());
+                }
+            }
+            MainMenu::View => {
+                items.push(
+                    menu_action("menu-fullscreen", "进入/退出全屏", None, theme)
+                        .on_click(cx.listener(|this, _, window, _cx| {
+                            this.open_menu = None;
+                            this.menu_open = false;
+                            window.toggle_fullscreen();
+                        }))
+                        .into_any_element(),
+                );
+            }
+            MainMenu::Window => {
+                items.push(
+                    menu_action("menu-minimize", "最小化", None, theme)
+                        .on_click(cx.listener(|this, _, window, _cx| {
+                            this.open_menu = None;
+                            this.menu_open = false;
+                            window.minimize_window();
+                        }))
+                        .into_any_element(),
+                );
+            }
+            MainMenu::Navigate
+            | MainMenu::Code
+            | MainMenu::Run
+            | MainMenu::Tools
+            | MainMenu::Git
+            | MainMenu::Help => {
+                items.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .h(px(28.))
+                        .px_2()
+                        .text_color(rgb(theme.disabled))
+                        .child("尚未提供")
+                        .into_any_element(),
+                );
+            }
+        }
+        div()
+            .absolute()
+            .top(px(40.))
+            .left(left)
+            .w(px(216.))
+            .p_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(theme.border_strong))
+            .bg(rgb(theme.background))
+            .occlude()
+            .children(items)
             .into_any_element()
     }
 
@@ -2380,7 +2558,14 @@ impl Workbench {
                     .bg(rgb(theme.background))
                     .border_b_1()
                     .border_color(rgb(theme.border))
-                    .child(div().absolute().inset_0().child(titlebar_drag_region()))
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            // 3 个窗口按钮 × 46px：让拖动命中区不盖住右上角的三键
+                            .right(px(138.))
+                            .child(titlebar_drag_region()),
+                    )
                     .child(
                         div()
                             .text_size(px(12.5))
@@ -3257,6 +3442,77 @@ pub(crate) enum MenuCommand {
     Quit,
 }
 
+/// Top-level entries of the in-window menu bar (Windows only), mirroring the macOS menu.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MainMenu {
+    File,
+    Edit,
+    View,
+    Navigate,
+    Code,
+    Run,
+    Tools,
+    Git,
+    Window,
+    Help,
+}
+
+#[cfg(target_os = "windows")]
+impl MainMenu {
+    const ALL: [Self; 10] = [
+        Self::File,
+        Self::Edit,
+        Self::View,
+        Self::Navigate,
+        Self::Code,
+        Self::Run,
+        Self::Tools,
+        Self::Git,
+        Self::Window,
+        Self::Help,
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::File => "文件",
+            Self::Edit => "编辑",
+            Self::View => "视图",
+            Self::Navigate => "导航",
+            Self::Code => "代码",
+            Self::Run => "运行",
+            Self::Tools => "工具",
+            Self::Git => "Git",
+            Self::Window => "窗口",
+            Self::Help => "帮助",
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::File => 0,
+            Self::Edit => 1,
+            Self::View => 2,
+            Self::Navigate => 3,
+            Self::Code => 4,
+            Self::Run => 5,
+            Self::Tools => 6,
+            Self::Git => 7,
+            Self::Window => 8,
+            Self::Help => 9,
+        }
+    }
+}
+
+/// Width of one menu-bar entry and the gap between entries; the dropdown aligns under these.
+#[cfg(target_os = "windows")]
+const MENU_ITEM_W: f32 = 52.0;
+#[cfg(target_os = "windows")]
+const MENU_ITEM_GAP: f32 = 4.0;
+/// Left padding of the header row (`.px_1()` = 4 px).
+#[cfg(target_os = "windows")]
+const MENU_BAR_LEFT: f32 = 4.0;
+
 impl Workbench {
     /// Runs a native menu command. Menu actions are delivered while the active window is already
     /// borrowed, so anything that needs the window is deferred to the end of the effect flush.
@@ -3384,7 +3640,7 @@ impl Workbench {
                     .child(self.render_bottom_content()),
             );
 
-        div()
+        let root = div()
             .flex()
             .flex_col()
             .size_full()
@@ -3394,8 +3650,12 @@ impl Workbench {
                 cx.listener(|this, event, _, cx| this.handle_modifiers(event, cx)),
             )
             .on_key_down(cx.listener(|this, event, _, cx| this.handle_key_down(event, cx)))
-            .child(self.render_header(cx))
-            .child(self.render_classic_menu(cx))
+            .child(self.render_header(cx));
+
+        #[cfg(not(target_os = "windows"))]
+        let root = root.child(self.render_classic_menu(cx));
+
+        let root = root
             .child(div().flex_1().overflow_hidden().child(vertical))
             .child(self.render_bottom_buttons(cx))
             .child(self.render_status_bar())
@@ -3404,8 +3664,32 @@ impl Workbench {
             })
             .when(self.settings_open, |root| {
                 root.child(self.render_settings(window, cx))
+            });
+
+        #[cfg(target_os = "windows")]
+        let root = root
+            .when(self.menu_open, |root| {
+                root.child(
+                    div()
+                        .id("menu-backdrop")
+                        .absolute()
+                        .top(px(40.))
+                        .right_0()
+                        .bottom_0()
+                        .left(px(0.))
+                        .occlude()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.menu_open = false;
+                            this.open_menu = None;
+                            cx.notify();
+                        })),
+                )
             })
-            .into_any_element()
+            .when_some(self.open_menu, |root, menu| {
+                root.child(self.render_menu_dropdown(menu, cx))
+            });
+
+        root.into_any_element()
     }
 }
 
@@ -4052,6 +4336,55 @@ fn read_only_row(text: impl Into<SharedString>, theme: WorkbenchTheme) -> Div {
         .text_size(px(11.5))
         .text_color(rgb(theme.muted))
         .child(text.into())
+}
+
+#[cfg(target_os = "windows")]
+fn menu_action(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    shortcut: Option<&'static str>,
+    theme: WorkbenchTheme,
+) -> Stateful<Div> {
+    let item = div()
+        .id(id)
+        .flex()
+        .items_center()
+        .h(px(28.))
+        .px_2()
+        .rounded_sm()
+        .text_color(rgb(theme.text_dim))
+        .hover(move |item| item.bg(rgb(theme.hover)))
+        .cursor_pointer()
+        .child(label);
+    match shortcut {
+        Some(key) => item.child(
+            div()
+                .flex_1()
+                .text_size(px(11.))
+                .text_color(rgb(theme.muted))
+                .child(key),
+        ),
+        None => item,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn menu_disabled(label: &'static str, theme: WorkbenchTheme) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .h(px(28.))
+        .px_2()
+        .text_color(rgb(theme.disabled))
+        .child(label)
+}
+
+#[cfg(target_os = "windows")]
+fn menu_separator(theme: WorkbenchTheme) -> Div {
+    div()
+        .px_2()
+        .py_1()
+        .child(div().h(px(1.)).bg(rgb(theme.border)))
 }
 
 fn menu_placeholder(label: &'static str, theme: WorkbenchTheme) -> Div {

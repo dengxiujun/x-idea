@@ -270,7 +270,7 @@
 <div class="doc">
   <h1>X IDEA · 工作台界面设计稿 v3 · 深浅双主题</h1>
   <p class="sub">
-    布局、尺寸、交互全部沿用 v2：<b>单行 40 px 顶栏</b>（无主工具栏行）、菜单默认隐藏（☰ / Alt）、底部面板默认收起、状态栏预留空槽、<b>仅 Windows 自绘窗口三键</b>、右侧只留通知与 Maven/Gradle。
+    布局、尺寸、交互全部沿用 v2：<b>单行 40 px 顶栏</b>（无主工具栏行）、菜单收进顶栏（Windows：点 ☰ / Alt 就地切换为菜单栏，不新增行，默认展开文件）、底部面板默认收起、状态栏预留空槽、<b>仅 Windows 自绘窗口三键</b>、右侧只留通知与 Maven/Gradle。
     这一版新增的是<b>主题</b>：同一套组件，两套 token——浅色照你的截图，深色照 IDEA 的 Darcula 观感。
   </p>
 
@@ -513,12 +513,16 @@
             <div class="statusbar" style="border-top:0"><div class="slot"></div><div class="vsep2"></div><div>正在读取 src…</div><div class="grow"></div><div>UTF-8</div><div class="vsep2"></div><div>LF</div></div>
           </div>
           <div class="demo">
-            <div class="demo-title">菜单（已实现 / 未实现）</div>
+            <div class="demo-title">菜单（Windows：点 ☰ 顶栏就地切换为菜单栏，默认展开文件）</div>
+            <div class="menubar" style="border-top:1px solid var(--border)">
+              <div class="mi on">文件</div><div class="mi">编辑</div><div class="mi">视图</div><div class="mi">导航</div><div class="mi">代码</div><div class="mi">运行</div><div class="mi">工具</div><div class="mi">Git</div><div class="mi">窗口</div><div class="mi">帮助</div>
+            </div>
             <div class="menu-pop" style="border:0;box-shadow:none">
-              <div class="it2">Open Project…<span class="k">Ctrl+O</span></div>
-              <div class="it2 off">New…<span class="k">未实现</span></div>
+              <div class="it2">打开项目…<span class="k">Ctrl+O</span></div>
+              <div class="it2">关闭项目</div>
               <div class="sep2"></div>
-              <div class="it2 sel">Active Tool Window<span class="k">▸</span></div>
+              <div class="it2 off">视图 → 进入/退出全屏 · 窗口 → 最小化</div>
+              <div class="it2 off">编辑 / 导航 / 代码 / 运行 / 工具 / Git / 帮助<span class="k">尚未提供</span></div>
             </div>
           </div>
           <div class="demo">
@@ -560,12 +564,16 @@
             <div class="statusbar" style="border-top:0"><div class="slot"></div><div class="vsep2"></div><div>正在读取 src…</div><div class="grow"></div><div>UTF-8</div><div class="vsep2"></div><div>LF</div></div>
           </div>
           <div class="demo">
-            <div class="demo-title">菜单（已实现 / 未实现）</div>
+            <div class="demo-title">菜单（Windows：点 ☰ 顶栏就地切换为菜单栏，默认展开文件）</div>
+            <div class="menubar" style="border-top:1px solid var(--border)">
+              <div class="mi on">文件</div><div class="mi">编辑</div><div class="mi">视图</div><div class="mi">导航</div><div class="mi">代码</div><div class="mi">运行</div><div class="mi">工具</div><div class="mi">Git</div><div class="mi">窗口</div><div class="mi">帮助</div>
+            </div>
             <div class="menu-pop" style="border:0;box-shadow:none">
-              <div class="it2">Open Project…<span class="k">Ctrl+O</span></div>
-              <div class="it2 off">New…<span class="k">未实现</span></div>
+              <div class="it2">打开项目…<span class="k">Ctrl+O</span></div>
+              <div class="it2">关闭项目</div>
               <div class="sep2"></div>
-              <div class="it2 sel">Active Tool Window<span class="k">▸</span></div>
+              <div class="it2 off">视图 → 进入/退出全屏 · 窗口 → 最小化</div>
+              <div class="it2 off">编辑 / 导航 / 代码 / 运行 / 工具 / Git / 帮助<span class="k">尚未提供</span></div>
             </div>
           </div>
           <div class="demo">
@@ -738,7 +746,7 @@
       </ul>
       <b style="display:block;margin-top:10px">其它已定稿（沿用 v2）</b>
       <ul>
-        <li>单行 40 px 顶栏、无主工具栏行；菜单默认隐藏（☰ / Alt）。</li>
+        <li>单行 40 px 顶栏、无主工具栏行；菜单收进顶栏（Windows：点 ☰ / Alt 就地切换为菜单栏，不新增行，默认展开文件）。</li>
         <li>底部工具窗口默认收起；状态栏预留空槽。</li>
         <li>窗口三键仅 Windows 自绘；macOS 原生红黄绿灯；Linux 系统装饰。</li>
         <li>右侧工具窗口条只留通知与 Maven/Gradle。</li>
