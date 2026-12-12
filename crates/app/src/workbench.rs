@@ -50,6 +50,7 @@ struct ProjectView {
     project: Arc<Project>,
     root: PathBuf,
     name: String,
+    branch: Option<String>,
     children: HashMap<PathBuf, Vec<DirectoryEntry>>,
     expanded: BTreeSet<PathBuf>,
     loading: BTreeSet<PathBuf>,
@@ -269,6 +270,7 @@ impl Workbench {
                     .map_err(|error| error.to_string())?,
             );
             let root = project.root().as_path().to_path_buf();
+            let branch = project.current_git_branch().ok().flatten();
             // Start watching before the first snapshot so changes made during the initial read
             // are either observed here or queued for the consumer.
             let watcher = WorkspaceWatcher::start(&root).map_err(|error| error.to_string())?;
@@ -285,7 +287,7 @@ impl Workbench {
                     .read_root_children()
                     .map_err(|error| error.to_string())?;
             }
-            Ok::<_, String>((project, root, children, watcher))
+            Ok::<_, String>((project, root, branch, children, watcher))
         });
 
         cx.spawn(async move |this, cx| {
@@ -295,7 +297,7 @@ impl Workbench {
                     return;
                 }
                 match result {
-                    Ok((project, root, root_children, watcher)) => {
+                    Ok((project, root, branch, root_children, watcher)) => {
                         let name = path
                             .file_name()
                             .map(|name| name.to_string_lossy().into_owned())
@@ -308,6 +310,7 @@ impl Workbench {
                             project,
                             root,
                             name,
+                            branch,
                             children,
                             expanded,
                             loading: BTreeSet::new(),
@@ -885,11 +888,71 @@ impl Workbench {
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
-        let project_label = self
+        let project_name = self
             .project
             .as_ref()
             .map(|project| project.name.clone())
             .unwrap_or_else(|| "未打开项目".to_owned());
+        let branch = self
+            .project
+            .as_ref()
+            .and_then(|project| project.branch.clone())
+            .unwrap_or_else(|| "无分支".to_owned());
+
+        let project_pill = div()
+            .id("project-selector")
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(28.))
+            .max_w(px(260.))
+            .px_2()
+            .rounded_sm()
+            .hover(move |pill| pill.bg(rgb(theme.hover)))
+            .cursor_pointer()
+            .child(IconName::FolderOpen)
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(12.5))
+                    .whitespace_nowrap()
+                    .child(project_name),
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.open_project(cx)));
+
+        let branch_pill = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(28.))
+            .max_w(px(180.))
+            .px_2()
+            .rounded_sm()
+            .text_color(rgb(if self.project.is_some() {
+                theme.text_dim
+            } else {
+                theme.disabled
+            }))
+            .child(IconName::GitBranch)
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(12.5))
+                    .whitespace_nowrap()
+                    .child(branch),
+            );
+
+        let run_configuration = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(28.))
+            .max_w(px(230.))
+            .px_2()
+            .rounded_sm()
+            .text_color(rgb(theme.disabled))
+            .child("未配置运行项");
+
         div()
             .flex()
             .items_center()
@@ -904,30 +967,12 @@ impl Workbench {
                 icon_button("main-menu", IconName::Menu, theme)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(cx))),
             )
-            .child(
-                icon_button("open-project", IconName::FolderOpen, theme)
-                    .on_click(cx.listener(|this, _, _, cx| this.open_project(cx))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .h(px(28.))
-                    .px_2()
-                    .rounded_sm()
-                    .text_size(px(12.5))
-                    .child(project_label),
-            )
-            .child(
-                div()
-                    .w(px(1.))
-                    .h(px(18.))
-                    .mx_1()
-                    .bg(rgb(theme.border_strong)),
-            )
+            .child(project_pill)
+            .child(branch_pill)
+            .child(titlebar_drag_region())
+            .child(run_configuration)
             .child(disabled_icon_button(IconName::Play, theme))
             .child(disabled_icon_button(IconName::Bug, theme))
-            .child(titlebar_drag_region())
             .child(disabled_icon_button(IconName::Search, theme))
             .child(disabled_icon_button(IconName::Sparkles, theme))
             .child(window_buttons(theme))

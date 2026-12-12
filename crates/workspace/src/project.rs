@@ -5,6 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 use std::sync::RwLock;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -61,6 +62,27 @@ impl Project {
 
     pub fn root(&self) -> &NormalizedPath {
         &self.root
+    }
+
+    /// Returns the checked-out branch name when this project is inside a Git work tree.
+    ///
+    /// Git discovery is kept behind the workspace service so UI code never reads repository
+    /// metadata directly. Detached HEADs and non-Git directories intentionally return `None`.
+    pub fn current_git_branch(&self) -> io::Result<Option<String>> {
+        let root = self.root.as_path().to_string_lossy().into_owned();
+        let output = Command::new("git")
+            .args(["-C", root.as_str(), "branch", "--show-current"])
+            .output()?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+
+        let branch = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if branch.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(branch))
+        }
     }
 
     pub fn filter_decision(
