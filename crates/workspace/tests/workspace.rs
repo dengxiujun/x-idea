@@ -362,6 +362,54 @@ fn settings_persist_as_toml_and_project_settings_are_separate() {
 }
 
 #[test]
+fn saving_settings_never_touches_gitignore_or_other_project_files() {
+    let temp = tempdir().unwrap();
+    let project_dir = temp.path().join("project");
+    fs::create_dir_all(project_dir.join("build/reports")).unwrap();
+    fs::write(project_dir.join(".gitignore"), "ignored/\n").unwrap();
+    fs::write(project_dir.join("build/reports/index.html"), "report").unwrap();
+
+    let settings_store = SettingsStore::new(temp.path().join("data/settings.toml"));
+    let project_store =
+        x_idea_workspace::ProjectSettingsStore::new(project_dir.join(".x-idea/settings.toml"));
+    let mut settings = WorkspaceSettings::default();
+    settings.global_rules = vec![FilterRule::new("**/*.log", RuleAction::Hide).unwrap()];
+    let project_settings = x_idea_workspace::ProjectSettings {
+        version: x_idea_workspace::SETTINGS_VERSION,
+        rules: vec![FilterRule::new("build/**", RuleAction::Show).unwrap()],
+    };
+    settings_store.save(&settings).unwrap();
+    project_store.save(&project_settings).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(project_dir.join(".gitignore")).unwrap(),
+        "ignored/\n"
+    );
+    assert_eq!(
+        fs::read_to_string(project_dir.join("build/reports/index.html")).unwrap(),
+        "report"
+    );
+    let project_entries = fs::read_dir(&project_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    assert!(!project_entries.iter().any(|name| name.contains(".tmp-")));
+
+    let project = Project::with_rules(
+        &project_dir,
+        settings.global_rules.clone(),
+        project_settings.rules.clone(),
+    )
+    .unwrap();
+    let names = names(project.read_root_children().unwrap());
+    assert!(names.contains(&"build".to_owned()));
+    assert_eq!(
+        fs::read_to_string(project_dir.join(".gitignore")).unwrap(),
+        "ignored/\n"
+    );
+}
+
+#[test]
 fn corrupt_non_utf8_and_unsupported_versions_recover_with_backup() {
     let temp = tempdir().unwrap();
     let settings_path = temp.path().join("settings.toml");
