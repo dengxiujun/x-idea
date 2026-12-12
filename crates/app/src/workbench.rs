@@ -1,4 +1,8 @@
 use crate::file_icons::{FileIconKind, classify_file_icon};
+use crate::layout::{
+    BOTTOM_HEIGHT_MAX, BOTTOM_HEIGHT_MIN, PROJECT_WIDTH_MAX, PROJECT_WIDTH_MIN,
+    clamp_bottom_height, clamp_project_width,
+};
 use crate::preview_tabs::PreviewTabs;
 use crate::theme::{ThemeKind, WorkbenchTheme, resolve_theme};
 use gpui_kit::assets::IconName;
@@ -559,13 +563,8 @@ impl Workbench {
         let task = cx.background_executor().spawn(async move {
             match load_preview(&task_path) {
                 Ok(preview) => PreviewOutcome::Loaded(preview),
-                Err(error) => {
-                    if task_path.exists() {
-                        PreviewOutcome::Failed(error.to_string())
-                    } else {
-                        PreviewOutcome::Missing
-                    }
-                }
+                Err(error) if error.is_not_found() => PreviewOutcome::Missing,
+                Err(error) => PreviewOutcome::Failed(error.to_string()),
             }
         });
         cx.spawn(async move |this, cx| {
@@ -1472,8 +1471,8 @@ impl Workbench {
 impl Render for Workbench {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
-        let project_width = self.settings.ui.project_width.clamp(220, 600);
-        let bottom_height = self.settings.ui.bottom_height.clamp(100, 480);
+        let project_width = clamp_project_width(self.settings.ui.project_width);
+        let bottom_height = clamp_bottom_height(self.settings.ui.bottom_height);
         let bottom_visible = self.bottom_tool.is_some();
         let workbench = cx.entity();
         let horizontal = gpui_kit::base::h_resizable("workbench-horizontal")
@@ -1483,7 +1482,7 @@ impl Render for Workbench {
                     let Some(width) = state.read(cx).sizes().first().copied() else {
                         return;
                     };
-                    let width = u32::from(width).clamp(220, 600) as u16;
+                    let width = clamp_project_width(u32::from(width) as u16);
                     workbench.update(cx, |workbench, cx| {
                         if workbench.settings.ui.project_width != width {
                             workbench.settings.ui.project_width = width;
@@ -1495,7 +1494,7 @@ impl Render for Workbench {
             .child(
                 gpui_kit::base::resizable_panel()
                     .size(px(project_width as f32))
-                    .size_range(px(220.)..px(600.))
+                    .size_range(px(PROJECT_WIDTH_MIN as f32)..px(PROJECT_WIDTH_MAX as f32))
                     .fixed()
                     .flex_none()
                     .child(self.render_project_panel(cx)),
@@ -1526,7 +1525,7 @@ impl Render for Workbench {
                     let Some(height) = state.read(cx).sizes().get(1).copied() else {
                         return;
                     };
-                    let height = u32::from(height).clamp(100, 480) as u16;
+                    let height = clamp_bottom_height(u32::from(height) as u16);
                     workbench.update(cx, |workbench, cx| {
                         if workbench.settings.ui.bottom_height != height {
                             workbench.settings.ui.bottom_height = height;
@@ -1540,7 +1539,7 @@ impl Render for Workbench {
                 gpui_kit::base::resizable_panel()
                     .visible(bottom_visible)
                     .size(px(bottom_height as f32))
-                    .size_range(px(100.)..px(480.))
+                    .size_range(px(BOTTOM_HEIGHT_MIN as f32)..px(BOTTOM_HEIGHT_MAX as f32))
                     .fixed()
                     .flex_none()
                     .child(self.render_bottom_content()),
@@ -1584,19 +1583,18 @@ fn window_buttons(theme: WorkbenchTheme) -> AnyElement {
         .flex()
         .h_full()
         .child(
-            window_button("window-minimize", IconName::Minus, theme)
+            window_button("window-minimize", IconName::Minus, theme, false)
                 .window_control_area(WindowControlArea::Min)
                 .on_click(|_, window, _| window.minimize_window()),
         )
         .child(
-            window_button("window-maximize", IconName::Square, theme)
+            window_button("window-maximize", IconName::Square, theme, false)
                 .window_control_area(WindowControlArea::Max)
                 .on_click(|_, window, _| window.zoom_window()),
         )
         .child(
-            window_button("window-close", IconName::X, theme)
+            window_button("window-close", IconName::X, theme, true)
                 .window_control_area(WindowControlArea::Close)
-                .hover(|button| button.bg(rgb(0xe81123)).text_color(rgb(0xffffff)))
                 .on_click(|_, window, _| window.remove_window()),
         )
         .into_any_element()
@@ -1608,7 +1606,12 @@ fn window_buttons(_: WorkbenchTheme) -> AnyElement {
 }
 
 #[cfg(target_os = "windows")]
-fn window_button(id: &'static str, icon: IconName, theme: WorkbenchTheme) -> Stateful<Div> {
+fn window_button(
+    id: &'static str,
+    icon: IconName,
+    theme: WorkbenchTheme,
+    close: bool,
+) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -1617,7 +1620,11 @@ fn window_button(id: &'static str, icon: IconName, theme: WorkbenchTheme) -> Sta
         .w(px(46.))
         .h(px(40.))
         .text_color(rgb(theme.text_dim))
-        .hover(move |button| button.bg(rgb(theme.hover)))
+        .hover(move |button| {
+            button
+                .bg(rgb(if close { 0xe81123 } else { theme.hover }))
+                .text_color(rgb(if close { 0xffffff } else { theme.text_dim }))
+        })
         .child(icon)
 }
 

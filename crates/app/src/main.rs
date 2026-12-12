@@ -1,4 +1,5 @@
 mod file_icons;
+mod layout;
 mod preview_tabs;
 mod theme;
 mod workbench;
@@ -7,19 +8,25 @@ use gpui_kit::*;
 use workbench::Workbench;
 
 fn workbench_window_options() -> WindowOptions {
-    let mut options = WindowOptions {
+    let options = WindowOptions {
         window_min_size: Some(size(px(720.), px(480.))),
         ..WindowOptions::default()
     };
     #[cfg(target_os = "windows")]
     {
-        options.titlebar = Some(TitlebarOptions {
-            title: Some("X IDEA".into()),
-            appears_transparent: true,
-            ..TitlebarOptions::default()
-        });
+        WindowOptions {
+            titlebar: Some(TitlebarOptions {
+                title: Some("X IDEA".into()),
+                appears_transparent: true,
+                ..TitlebarOptions::default()
+            }),
+            ..options
+        }
     }
-    options
+    #[cfg(not(target_os = "windows"))]
+    {
+        options
+    }
 }
 
 fn main() {

@@ -110,6 +110,15 @@ pub enum PreviewError {
     NotRegularFile(PathBuf),
 }
 
+impl PreviewError {
+    pub fn is_not_found(&self) -> bool {
+        matches!(
+            self,
+            Self::Io { source, .. } if source.kind() == io::ErrorKind::NotFound
+        )
+    }
+}
+
 impl fmt::Display for PreviewError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

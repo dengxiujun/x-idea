@@ -165,6 +165,9 @@ fn preview_enforces_limit_and_detects_bom_binary_and_invalid_utf8() {
         load_preview(&invalid).unwrap().content,
         PreviewContent::Unavailable(PreviewUnavailableReason::UnsupportedEncoding)
     );
+
+    let missing = temp.path().join("missing.txt");
+    assert!(load_preview(missing).unwrap_err().is_not_found());
 }
 
 #[test]
