@@ -4,6 +4,6 @@ version = "0.1.0"
 edition.workspace = true
 
 [dependencies]
-gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "assets", "x11"] }
+gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "assets", "component", "x11"] }
 smol = "2"
 x-idea-workspace = { path = "../workspace" }

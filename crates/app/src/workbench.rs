@@ -6,6 +6,8 @@ use crate::layout::{
 use crate::preview_tabs::PreviewTabs;
 use crate::theme::{ThemeKind, WorkbenchTheme, resolve_theme};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::{ScrollbarMode, ScrollbarStyles, Theme as ScrollbarTheme};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::collections::{BTreeSet, HashMap};
@@ -142,12 +144,14 @@ impl Workbench {
         };
 
         let theme_kind = resolve_theme(settings.ui.theme, window.appearance());
+        sync_scrollbar_theme(cx, theme_kind);
         let appearance_subscription =
             cx.observe_window_appearance(window, |workbench, window, cx| {
                 if workbench.settings.ui.theme == ThemePreference::System {
                     let next = resolve_theme(ThemePreference::System, window.appearance());
                     if next != workbench.theme_kind {
                         workbench.theme_kind = next;
+                        sync_scrollbar_theme(cx, next);
                         cx.notify();
                     }
                 }
@@ -191,6 +195,7 @@ impl Workbench {
     ) {
         self.settings.ui.theme = preference;
         self.theme_kind = resolve_theme(preference, window.appearance());
+        sync_scrollbar_theme(cx, self.theme_kind);
         self.settings_note = Some(format!(
             "主题已切换为{}。",
             match preference {
@@ -991,6 +996,8 @@ impl Workbench {
             div()
                 .flex()
                 .flex_col()
+                .items_start()
+                .min_w_full()
                 .when_some(root_error, |panel, error| {
                     panel.child(
                         div()
@@ -1051,7 +1058,7 @@ impl Workbench {
                 div()
                     .id("project-panel-scroll")
                     .flex_1()
-                    .overflow_y_scroll()
+                    .overflow_scrollbar()
                     .child(if self.settings_open {
                         self.render_settings(cx).into_any_element()
                     } else {
@@ -1081,6 +1088,8 @@ impl Workbench {
             .pl(px(10. + row.depth as f32 * 16.))
             .pr_2()
             .cursor_pointer()
+            .flex_shrink_0()
+            .whitespace_nowrap()
             .when(row.selected, |line| {
                 line.bg(rgb(theme.selected))
                     .border_1()
@@ -1093,7 +1102,7 @@ impl Workbench {
                     .child(marker),
             )
             .child(file_icon_badge(icon, row.expanded, theme))
-            .child(div().flex_1().overflow_hidden().child(row.name));
+            .child(div().flex_none().whitespace_nowrap().child(row.name));
         line = match row.kind {
             NodeKind::Directory => line.on_click(
                 cx.listener(move |this, _, _, cx| this.toggle_directory(path.clone(), cx)),
@@ -1106,6 +1115,9 @@ impl Workbench {
         div()
             .flex()
             .flex_col()
+            .items_start()
+            .min_w_full()
+            .flex_shrink_0()
             .child(line)
             .when_some(row.error, |container, error| {
                 container.child(
@@ -1715,6 +1727,24 @@ fn preview_message(message: impl Into<SharedString>, color: u32) -> AnyElement {
         .text_color(rgb(color))
         .child(message.into())
         .into_any_element()
+}
+
+/// Keeps the shared scrollbar theme aligned with the workbench palette, and keeps the bars
+/// visible whenever a panel's content overflows instead of fading them out after a scroll.
+fn sync_scrollbar_theme(cx: &mut Context<Workbench>, kind: ThemeKind) {
+    let palette = WorkbenchTheme::for_kind(kind);
+    cx.update_default_global::<ScrollbarTheme, _>(|theme, _| {
+        theme.scrollbar = theme
+            .scrollbar
+            .clone()
+            .with_mode(ScrollbarMode::Always)
+            .with_styles(
+                ScrollbarStyles::default()
+                    .thumb(|thumb| thumb.bg(rgb(palette.muted_2)))
+                    .thumb_hover(|thumb| thumb.bg(rgb(palette.muted)))
+                    .thumb_active(|thumb| thumb.bg(rgb(palette.accent))),
+            );
+    });
 }
 
 fn action_button(
