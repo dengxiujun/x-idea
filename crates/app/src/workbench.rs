@@ -4,6 +4,7 @@ use crate::layout::{
     clamp_bottom_height, clamp_project_width,
 };
 use crate::preview_tabs::PreviewTabs;
+use crate::settings_flow::{SaveOutcome, SettingsSession};
 use crate::theme::{ThemeKind, WorkbenchTheme, resolve_theme};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{ScrollbarMode, ScrollbarStyles, Theme as ScrollbarTheme};
@@ -33,12 +34,13 @@ pub struct Workbench {
     project_settings_store: Option<ProjectSettingsStore>,
     settings: WorkspaceSettings,
     project_settings: ProjectSettings,
-    settings_original: Option<WorkspaceSettings>,
-    project_settings_original: Option<ProjectSettings>,
+    settings_session: Option<SettingsSession>,
+    settings_session_id: u64,
     settings_open: bool,
-    settings_note: Option<String>,
+    settings_notes: Vec<String>,
     settings_saving: bool,
-    settings_dirty: bool,
+    settings_confirm_discard: bool,
+    system_dark: bool,
     status: String,
     generation: u64,
     preview_request: u64,
@@ -125,42 +127,26 @@ enum RuleScope {
 
 impl Workbench {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (settings_store, settings, status) = match SettingsStore::for_x_idea() {
-            Ok(store) => match store.load() {
-                Ok(load) => {
-                    let status = load
-                        .recovered_backup
-                        .map(|path| {
-                            format!("设置已恢复为默认值；损坏文件备份到 {}", path.display())
-                        })
-                        .unwrap_or_else(|| "准备就绪 · 请选择项目目录".to_owned());
-                    (Some(store), load.settings, status)
-                }
-                Err(error) => (
-                    Some(store),
-                    WorkspaceSettings::default(),
-                    format!("设置读取失败：{error}"),
-                ),
-            },
-            Err(error) => (
-                None,
-                WorkspaceSettings::default(),
-                format!("设置目录不可用：{error}"),
-            ),
+        let settings_store = SettingsStore::for_x_idea().ok();
+        let settings = WorkspaceSettings::default();
+        let status = match &settings_store {
+            Some(_) => "准备就绪 · 请选择项目目录".to_owned(),
+            None => "设置目录不可用：本次更改只在当前运行内生效。".to_owned(),
         };
 
+        let system_dark = matches!(
+            window.appearance(),
+            gpui_kit::WindowAppearance::Dark | gpui_kit::WindowAppearance::VibrantDark
+        );
         let theme_kind = resolve_theme(settings.ui.theme, window.appearance());
         sync_scrollbar_theme(cx, theme_kind);
-        if let Some(store) = settings_store.clone() {
-            // Only the exact legacy X IDEA path is removed; settings are not imported from it.
-            cx.background_executor()
-                .spawn(async move {
-                    let _ = store.remove_legacy_json();
-                })
-                .detach();
-        }
         let appearance_subscription =
             cx.observe_window_appearance(window, |workbench, window, cx| {
+                let dark = matches!(
+                    window.appearance(),
+                    gpui_kit::WindowAppearance::Dark | gpui_kit::WindowAppearance::VibrantDark
+                );
+                workbench.system_dark = dark;
                 if workbench.settings.ui.theme == ThemePreference::System {
                     let next = resolve_theme(ThemePreference::System, window.appearance());
                     if next != workbench.theme_kind {
@@ -171,7 +157,7 @@ impl Workbench {
                 }
             });
 
-        Self {
+        let workbench = Self {
             project: None,
             tabs: PreviewTabs::default(),
             preview: PreviewView::Empty,
@@ -182,12 +168,13 @@ impl Workbench {
             project_settings_store: None,
             settings,
             project_settings: ProjectSettings::default(),
-            settings_original: None,
-            project_settings_original: None,
+            settings_session: None,
+            settings_session_id: 0,
             settings_open: false,
-            settings_note: None,
+            settings_notes: Vec::new(),
             settings_saving: false,
-            settings_dirty: false,
+            settings_confirm_discard: false,
+            system_dark,
             status,
             generation: 0,
             preview_request: 0,
@@ -198,30 +185,79 @@ impl Workbench {
             watch_task: None,
             theme_kind,
             _appearance_subscription: appearance_subscription,
+        };
+        if let Some(store) = workbench.settings_store.clone() {
+            // Settings are read off the UI thread: the window is usable with defaults meanwhile.
+            let loader = store.clone();
+            let task = cx
+                .background_executor()
+                .spawn(async move { loader.load().map_err(|error| error.to_string()) });
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                let _ = this.update(cx, |workbench, cx| {
+                    workbench.apply_loaded_settings(result, cx);
+                });
+            })
+            .detach();
+            // Only the exact legacy X IDEA path is removed; settings are not imported from it.
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = store.remove_legacy_json();
+                })
+                .detach();
         }
+        workbench
     }
 
     fn theme(&self) -> WorkbenchTheme {
         WorkbenchTheme::for_kind(self.theme_kind)
     }
 
+    fn current_appearance(&self) -> gpui_kit::WindowAppearance {
+        if self.system_dark {
+            gpui_kit::WindowAppearance::Dark
+        } else {
+            gpui_kit::WindowAppearance::Light
+        }
+    }
+
+    fn apply_loaded_settings(
+        &mut self,
+        result: Result<x_idea_workspace::SettingsLoad, String>,
+        cx: &mut Context<Self>,
+    ) {
+        // A dialog opened before the load finished owns the current values; never overwrite it.
+        if self.settings_session.is_some() {
+            return;
+        }
+        match result {
+            Ok(load) => {
+                self.settings = load.settings;
+                self.theme_kind = resolve_theme(self.settings.ui.theme, self.current_appearance());
+                sync_scrollbar_theme(cx, self.theme_kind);
+                if let Some(backup) = load.recovered_backup {
+                    self.status =
+                        format!("设置已恢复为默认值；损坏文件备份到 {}", backup.display());
+                }
+            }
+            Err(error) => {
+                self.status = format!("设置读取失败：{error}");
+            }
+        }
+        cx.notify();
+    }
+
     fn set_theme_preference(
         &mut self,
         preference: ThemePreference,
-        window: &Window,
+        _window: &Window,
         cx: &mut Context<Self>,
     ) {
+        // Theme is a draft change: it previews immediately and only persists on apply.
         self.settings.ui.theme = preference;
-        self.theme_kind = resolve_theme(preference, window.appearance());
+        self.theme_kind = resolve_theme(preference, self.current_appearance());
         sync_scrollbar_theme(cx, self.theme_kind);
-        self.settings_note = Some(format!(
-            "主题已切换为{}。",
-            match preference {
-                ThemePreference::System => "跟随系统",
-                ThemePreference::Light => "浅色",
-                ThemePreference::Dark => "深色",
-            }
-        ));
+        self.settings_notes.clear();
         cx.notify();
     }
 
@@ -260,8 +296,9 @@ impl Workbench {
         let generation = self.generation;
         self.status = format!("正在打开 {}…", path.display());
         self.settings_open = false;
-        self.settings_original = None;
-        self.project_settings_original = None;
+        self.settings_session = None;
+        self.settings_confirm_discard = false;
+        self.settings_notes.clear();
         self.menu_open = false;
         self.tabs.clear();
         self.preview = PreviewView::Empty;
@@ -668,32 +705,146 @@ impl Workbench {
     }
 
     fn open_settings(&mut self, cx: &mut Context<Self>) {
-        self.settings_original = Some(self.settings.clone());
-        self.project_settings_original = Some(self.project_settings.clone());
+        if self.settings_open {
+            return;
+        }
+        self.settings_session_id += 1;
+        let project_root = self.project.as_ref().map(|project| project.root.clone());
+        self.settings_session = Some(SettingsSession::begin(
+            self.settings_session_id,
+            self.settings.clone(),
+            self.project_settings.clone(),
+            project_root,
+        ));
+        self.settings_notes.clear();
+        self.settings_confirm_discard = false;
         self.settings_open = true;
         self.menu_open = false;
         cx.notify();
     }
 
-    fn cancel_settings(&mut self, cx: &mut Context<Self>) {
-        if let Some(original) = self.settings_original.take() {
-            self.settings = original;
-        }
-        if let Some(original) = self.project_settings_original.take() {
-            self.project_settings = original;
+    fn settings_dirty(&self) -> bool {
+        self.settings_session
+            .as_ref()
+            .is_some_and(|session| session.is_dirty(&self.settings, &self.project_settings))
+    }
+
+    /// Closing means cancelling: drop the draft and restore the last persisted values.
+    fn close_settings(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self.settings_session.take() {
+            let (global, project) = session.restored();
+            self.settings = global;
+            self.project_settings = project;
+            self.theme_kind = resolve_theme(self.settings.ui.theme, self.current_appearance());
+            sync_scrollbar_theme(cx, self.theme_kind);
         }
         self.settings_open = false;
+        self.settings_confirm_discard = false;
+        self.settings_notes.clear();
         self.rebuild_project(cx);
         cx.notify();
     }
 
+    fn request_close_settings(&mut self, cx: &mut Context<Self>) {
+        if self.settings_dirty() {
+            self.settings_confirm_discard = true;
+            cx.notify();
+        } else {
+            self.close_settings(cx);
+        }
+    }
+
     fn apply_settings(&mut self, close: bool, cx: &mut Context<Self>) {
-        self.persist_settings(cx);
-        self.persist_rule_scope(RuleScope::Project, cx);
-        self.settings_original = None;
-        self.project_settings_original = None;
-        if close {
+        if self.settings_saving {
+            return;
+        }
+        let Some(session) = self.settings_session.clone() else {
             self.settings_open = false;
+            cx.notify();
+            return;
+        };
+        let pending = session.pending(&self.settings, &self.project_settings);
+        if pending.is_empty() {
+            if close {
+                self.close_settings(cx);
+            }
+            return;
+        }
+
+        let global_store = self.settings_store.clone();
+        let project_store = self.project_settings_store.clone();
+        let global_draft = self.settings.clone();
+        let project_draft = self.project_settings.clone();
+        let project_root = session.project_root().cloned();
+        self.settings_saving = true;
+        self.settings_notes.clear();
+        self.settings_confirm_discard = false;
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let global = if pending.global {
+                        Some(match &global_store {
+                            Some(store) => {
+                                store.save(&global_draft).map_err(|error| error.to_string())
+                            }
+                            None => Err("设置目录不可用".to_owned()),
+                        })
+                    } else {
+                        None
+                    };
+                    let project = if pending.project {
+                        Some(save_project(
+                            &project_store,
+                            project_root.as_deref(),
+                            &project_draft,
+                        ))
+                    } else {
+                        None
+                    };
+                    SaveOutcome { global, project }
+                })
+                .await;
+            let _ = this.update(cx, |workbench, cx| {
+                workbench.finish_apply(session.id(), outcome, close, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_apply(
+        &mut self,
+        session_id: u64,
+        outcome: SaveOutcome,
+        close: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_saving = false;
+        // The dialog was cancelled or replaced while the write was in flight.
+        if self
+            .settings_session
+            .as_ref()
+            .is_none_or(|session| session.id() != session_id)
+        {
+            return;
+        }
+        self.settings_notes = outcome.reports();
+        if let Some(session) = self.settings_session.as_mut() {
+            if outcome.global_ok() {
+                session.commit_global(&self.settings);
+            }
+            if outcome.project_ok() {
+                session.commit_project(&self.project_settings);
+            }
+        }
+        if close && outcome.all_ok() && !self.settings_dirty() {
+            self.close_settings(cx);
+            return;
+        }
+        if outcome.project.is_some() {
+            self.rebuild_project(cx);
         }
         cx.notify();
     }
@@ -725,7 +876,12 @@ impl Workbench {
         }
         if event.keystroke.key == "escape" && (self.menu_open || self.settings_open) {
             if self.settings_open {
-                self.cancel_settings(cx);
+                if self.settings_confirm_discard {
+                    self.settings_confirm_discard = false;
+                    cx.notify();
+                } else {
+                    self.request_close_settings(cx);
+                }
             } else {
                 self.menu_open = false;
                 cx.notify();
@@ -849,76 +1005,28 @@ impl Workbench {
         self.rebuild_project(cx);
     }
 
-    fn persist_rule_scope(&mut self, scope: RuleScope, cx: &mut Context<Self>) {
-        if matches!(scope, RuleScope::Global) {
-            self.persist_settings(cx);
+    /// Panel sizes are persisted immediately after a drag; they are not part of the dialog draft.
+    fn persist_sizes(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.settings_store.clone() else {
             return;
+        };
+        let settings = self.settings.clone();
+        if !self.settings_open {
+            if let Some(session) = self.settings_session.as_mut() {
+                session.commit_global(&settings);
+            }
         }
-        let Some(store) = self.project_settings_store.clone() else {
-            self.settings_note = Some("当前项目配置位置不可用；项目规则未保存。".to_owned());
-            return;
-        };
-        let Some(root) = self.project.as_ref().map(|project| project.root.clone()) else {
-            self.settings_note = Some("未打开项目；项目规则未保存。".to_owned());
-            return;
-        };
-        let project_settings = self.project_settings.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    // Git metadata stays with the Git coordination boundary: the project TOML is
-                    // only written after `.x-idea/` is confirmed excluded from the repository.
-                    match crate::git_settings::ensure_project_settings_excluded(&root) {
-                        Ok(_) => store
-                            .save(&project_settings)
-                            .map_err(|error| error.to_string()),
-                        Err(error) => Err(format!("无法确保 .x-idea/ 不被提交：{error}")),
-                    }
-                })
+                .spawn(async move { store.save(&settings).map_err(|error| error.to_string()) })
                 .await;
-            let _ = this.update(cx, |workbench, cx| {
-                workbench.settings_note = Some(match result {
-                    Ok(()) => "项目规则已保存。".to_owned(),
-                    Err(error) => format!("保存项目规则失败：{error}"),
+            if let Err(error) = result {
+                let _ = this.update(cx, |workbench, cx| {
+                    workbench.status = format!("保存面板尺寸失败：{error}");
+                    cx.notify();
                 });
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Writes settings on the background executor and reports the outcome in the settings panel,
-    /// so unrelated status messages cannot hide a persistence failure.
-    /// At most one save is in flight; later changes coalesce into a single follow-up save.
-    fn persist_settings(&mut self, cx: &mut Context<Self>) {
-        let Some(store) = self.settings_store.clone() else {
-            self.settings_note = Some("设置目录不可用：本次更改只在当前运行内生效。".to_owned());
-            return;
-        };
-        if self.settings_saving {
-            self.settings_dirty = true;
-            return;
-        }
-        self.settings_saving = true;
-        self.settings_dirty = false;
-        let settings = self.settings.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { store.save(&settings).map_err(|error| error.to_string()) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |workbench, cx| {
-                workbench.settings_saving = false;
-                workbench.settings_note = Some(match result {
-                    Ok(()) => "设置已保存到本机。".to_owned(),
-                    Err(error) => format!("保存设置失败：{error}"),
-                });
-                cx.notify();
-                if workbench.settings_dirty {
-                    workbench.persist_settings(cx);
-                }
-            });
+            }
         })
         .detach();
     }
@@ -1358,9 +1466,11 @@ impl Workbench {
                     .text_color(rgb(theme.muted))
                     .child("项目规则覆盖全局规则；设置仅保存在本机，不写入仓库。"),
             )
-            .when_some(self.settings_note.clone(), |panel, note| {
-                panel.child(div().text_color(rgb(theme.warning)).child(note))
-            })
+            .children(
+                self.settings_notes
+                    .iter()
+                    .map(|note| div().text_color(rgb(theme.warning)).child(note.clone())),
+            )
             .child(
                 div()
                     .flex()
@@ -1427,6 +1537,8 @@ impl Workbench {
             .items_center()
             .justify_center()
             .bg(rgb(0x00000066))
+            // The dialog is modal: the workbench behind it must not receive mouse input.
+            .occlude()
             .child(
                 div()
                     .w(px(820.))
@@ -1449,9 +1561,7 @@ impl Workbench {
                             .child(div().text_color(rgb(theme.muted)).child(" · X IDEA"))
                             .child(div().flex_1())
                             .child(icon_button("settings-close", IconName::X, theme).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.cancel_settings(cx);
-                                }),
+                                cx.listener(|this, _, _, cx| this.request_close_settings(cx)),
                             )),
                     )
                     .child(
@@ -1471,18 +1581,49 @@ impl Workbench {
                             .px_3()
                             .border_t_1()
                             .border_color(rgb(theme.border))
+                            .child(self.render_settings_confirm(cx))
                             .child(action_button("确定", "确定", theme).on_click(
                                 cx.listener(|this, _, _, cx| this.apply_settings(true, cx)),
                             ))
-                            .child(
-                                action_button("取消", "取消", theme).on_click(
-                                    cx.listener(|this, _, _, cx| this.cancel_settings(cx)),
-                                ),
-                            )
+                            .child(action_button("取消", "取消", theme).on_click(
+                                cx.listener(|this, _, _, cx| this.request_close_settings(cx)),
+                            ))
                             .child(action_button("应用", "应用", theme).on_click(
                                 cx.listener(|this, _, _, cx| this.apply_settings(false, cx)),
                             )),
                     ),
+            )
+            .into_any_element()
+    }
+
+    fn render_settings_confirm(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme();
+        if self.settings_saving {
+            return div()
+                .text_color(rgb(theme.muted))
+                .child("正在保存…")
+                .into_any_element();
+        }
+        if !self.settings_confirm_discard {
+            return div().into_any_element();
+        }
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_color(rgb(theme.warning))
+            .child("有未保存的修改。")
+            .child(
+                action_button("放弃修改", "放弃修改", theme)
+                    .on_click(cx.listener(|this, _, _, cx| this.close_settings(cx))),
+            )
+            .child(
+                action_button("继续编辑", "继续编辑", theme).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.settings_confirm_discard = false;
+                        cx.notify();
+                    },
+                )),
             )
             .into_any_element()
     }
@@ -1714,7 +1855,7 @@ impl Render for Workbench {
                     workbench.update(cx, |workbench, cx| {
                         if workbench.settings.ui.project_width != width {
                             workbench.settings.ui.project_width = width;
-                            workbench.persist_settings(cx);
+                            workbench.persist_sizes(cx);
                         }
                     });
                 }
@@ -1757,7 +1898,7 @@ impl Render for Workbench {
                     workbench.update(cx, |workbench, cx| {
                         if workbench.settings.ui.bottom_height != height {
                             workbench.settings.ui.bottom_height = height;
-                            workbench.persist_settings(cx);
+                            workbench.persist_sizes(cx);
                         }
                     });
                 }
@@ -2162,5 +2303,23 @@ fn display_path(path: &Path) -> String {
     match text.strip_prefix(r"\?\UNC\") {
         Some(rest) => format!(r"\{rest}"),
         None => text.strip_prefix(r"\?\").unwrap_or(&text).to_owned(),
+    }
+}
+
+/// Git projects must confirm `.x-idea/` is excluded before the project TOML is written.
+fn save_project(
+    store: &Option<ProjectSettingsStore>,
+    project_root: Option<&Path>,
+    settings: &ProjectSettings,
+) -> Result<(), String> {
+    let Some(store) = store else {
+        return Err("当前项目配置位置不可用".to_owned());
+    };
+    let Some(root) = project_root else {
+        return Err("未打开项目".to_owned());
+    };
+    match crate::git_settings::ensure_project_settings_excluded(root) {
+        Ok(_) => store.save(settings).map_err(|error| error.to_string()),
+        Err(error) => Err(format!("无法确保 .x-idea/ 不被提交：{error}")),
     }
 }

@@ -2,6 +2,7 @@ mod file_icons;
 mod git_settings;
 mod layout;
 mod preview_tabs;
+mod settings_flow;
 mod theme;
 mod workbench;
 
