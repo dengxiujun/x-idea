@@ -4,7 +4,10 @@ use crate::layout::{
     clamp_bottom_height, clamp_project_width,
 };
 use crate::preview_tabs::PreviewTabs;
-use crate::settings_flow::{SaveOutcome, SettingsSession, search_matches};
+use crate::settings_flow::{
+    RuleEffect, SaveOutcome, Scope as SettingsScope, SettingsSession, build_rule, move_rule,
+    rule_effect, search_matches,
+};
 use crate::theme::{ThemeKind, WorkbenchTheme, resolve_theme};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{ScrollbarMode, ScrollbarStyles, Theme as ScrollbarTheme};
@@ -18,7 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use x_idea_workspace::{
-    DirectoryEntry, FilterRule, NodeKind, NormalizedPath, Preview, PreviewContent, PreviewMetadata,
+    DirectoryEntry, NodeKind, NormalizedPath, Preview, PreviewContent, PreviewMetadata,
     PreviewUnavailableReason, Project, ProjectSettings, ProjectSettingsStore, RuleAction,
     SettingsStore, ThemePreference, WatchBatch, WatchSuppression, WorkspaceSettings,
     WorkspaceWatcher, load_preview,
@@ -63,12 +66,16 @@ pub struct Workbench {
     settings_page: SettingsPage,
     settings_search: Entity<InputState>,
     _settings_search_subscription: Subscription,
+    rule_input: Entity<InputState>,
+    _rule_input_subscription: Subscription,
+    rule_editor: Option<RuleEditor>,
     gear_menu_open: bool,
     system_dark: bool,
     status: String,
     generation: u64,
     preview_request: u64,
     directory_request: u64,
+    filter_request: u64,
     watch_sender: Option<smol::channel::Sender<WatchBatch>>,
     watch_suppression: Option<WatchSuppression>,
     watch_stop: Option<Arc<AtomicBool>>,
@@ -143,16 +150,69 @@ enum PreviewOutcome {
     Failed(String),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RuleScope {
     Global,
     Project,
+}
+
+impl RuleScope {
+    const fn settings_scope(self) -> SettingsScope {
+        match self {
+            Self::Global => SettingsScope::Global,
+            Self::Project => SettingsScope::Project,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Global => "全局",
+            Self::Project => "项目",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RuleEditor {
+    scope: RuleScope,
+    action: RuleAction,
+}
+
+#[derive(Clone)]
+struct RuleDrag {
+    scope: RuleScope,
+    index: usize,
+    label: String,
+    background: u32,
+    border: u32,
+    text: u32,
+}
+
+impl Render for RuleDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(self.border))
+            .bg(rgb(self.background))
+            .text_color(rgb(self.text))
+            .child(self.label.clone())
+    }
 }
 
 impl Workbench {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索设置"));
         let search_subscription = cx.subscribe(&settings_search, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let rule_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("例如 **/*.log 或 build/**"));
+        let rule_input_subscription = cx.subscribe(&rule_input, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
             }
@@ -207,12 +267,16 @@ impl Workbench {
             settings_page: SettingsPage::Appearance,
             settings_search,
             _settings_search_subscription: search_subscription,
+            rule_input,
+            _rule_input_subscription: rule_input_subscription,
+            rule_editor: None,
             gear_menu_open: false,
             system_dark,
             status,
             generation: 0,
             preview_request: 0,
             directory_request: 0,
+            filter_request: 0,
             watch_sender: None,
             watch_suppression: None,
             watch_stop: None,
@@ -338,6 +402,8 @@ impl Workbench {
         self.preview = PreviewView::Empty;
         self.bottom_tool = None;
         self.project = None;
+        self.project_settings_store = None;
+        self.project_settings = ProjectSettings::default();
         // Stop the previous project's watcher thread instead of leaking it.
         if let Some(stop) = self.watch_stop.take() {
             stop.store(true, Ordering::Relaxed);
@@ -752,6 +818,7 @@ impl Workbench {
         ));
         self.settings_notes.clear();
         self.settings_confirm_discard = false;
+        self.rule_editor = None;
         self.settings_open = true;
         self.menu_open = false;
         self.gear_menu_open = false;
@@ -776,11 +843,15 @@ impl Workbench {
         self.settings_open = false;
         self.settings_confirm_discard = false;
         self.settings_notes.clear();
+        self.rule_editor = None;
         self.rebuild_project(cx);
         cx.notify();
     }
 
     fn request_close_settings(&mut self, cx: &mut Context<Self>) {
+        if self.settings_saving {
+            return;
+        }
         if self.settings_dirty() {
             self.settings_confirm_discard = true;
             cx.notify();
@@ -810,6 +881,8 @@ impl Workbench {
         let project_store = self.project_settings_store.clone();
         let global_draft = self.settings.clone();
         let project_draft = self.project_settings.clone();
+        let submitted_global = global_draft.clone();
+        let submitted_project = project_draft.clone();
         let project_root = session.project_root().cloned();
         self.settings_saving = true;
         self.settings_notes.clear();
@@ -842,7 +915,14 @@ impl Workbench {
                 })
                 .await;
             let _ = this.update(cx, |workbench, cx| {
-                workbench.finish_apply(session.id(), outcome, close, cx);
+                workbench.finish_apply(
+                    session.id(),
+                    outcome,
+                    close,
+                    submitted_global,
+                    submitted_project,
+                    cx,
+                );
             });
         })
         .detach();
@@ -854,6 +934,8 @@ impl Workbench {
         session_id: u64,
         outcome: SaveOutcome,
         close: bool,
+        submitted_global: WorkspaceSettings,
+        submitted_project: ProjectSettings,
         cx: &mut Context<Self>,
     ) {
         self.settings_saving = false;
@@ -868,10 +950,10 @@ impl Workbench {
         self.settings_notes = outcome.reports();
         if let Some(session) = self.settings_session.as_mut() {
             if outcome.global_ok() {
-                session.commit_global(&self.settings);
+                session.commit_global(&submitted_global);
             }
             if outcome.project_ok() {
-                session.commit_project(&self.project_settings);
+                session.commit_project(&submitted_project);
             }
         }
         if close && outcome.all_ok() && !self.settings_dirty() {
@@ -951,79 +1033,65 @@ impl Workbench {
         self.tabs.active_path()
     }
 
-    fn add_rule(&mut self, scope: RuleScope, action: RuleAction, cx: &mut Context<Self>) {
-        let Some(root) = self.project.as_ref().map(|project| project.root.clone()) else {
-            self.status = "请先打开项目，再配置目录规则".to_owned();
+    fn begin_rule_edit(
+        &mut self,
+        scope: RuleScope,
+        action: RuleAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if scope == RuleScope::Project && self.project.is_none() {
+            return;
+        }
+        self.rule_editor = Some(RuleEditor { scope, action });
+        self.settings_notes.clear();
+        self.rule_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn cancel_rule_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.rule_editor = None;
+        self.rule_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn set_rule_action(&mut self, action: RuleAction, cx: &mut Context<Self>) {
+        if let Some(editor) = self.rule_editor.as_mut() {
+            editor.action = action;
+            cx.notify();
+        }
+    }
+
+    fn submit_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.rule_editor else {
+            return;
+        };
+        if editor.scope == RuleScope::Project && self.project.is_none() {
+            return;
+        }
+        let input = self.rule_input.read(cx).value().to_string();
+        let existing = match editor.scope {
+            RuleScope::Global => &self.settings.global_rules,
+            RuleScope::Project => &self.project_settings.rules,
+        };
+        let Ok(rule) = build_rule(&input, editor.action, existing) else {
             cx.notify();
             return;
         };
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("选择项目内目录".into()),
-        });
-        cx.spawn(async move |this, cx| match receiver.await {
-            Ok(Ok(Some(paths))) => {
-                let Some(path) = paths.into_iter().next() else {
-                    return;
-                };
-                // The native picker returns a platform path while the project root is canonical,
-                // so both sides must be normalized before they can be compared.
-                let task = cx.background_executor().spawn(async move {
-                    let canonical = NormalizedPath::canonicalize_directory(&path)
-                        .map_err(|error| error.to_string())?;
-                    let relative = canonical
-                        .as_path()
-                        .strip_prefix(&root)
-                        .ok()
-                        .filter(|relative| !relative.as_os_str().is_empty())
-                        .ok_or_else(|| "过滤规则只能选择当前项目内部的子目录".to_owned())?;
-                    Ok::<String, String>(relative.to_string_lossy().replace('\\', "/"))
-                });
-                let result = task.await;
-                let _ = this.update(cx, |workbench, cx| match result {
-                    Ok(relative) => match FilterRule::new(&relative, action) {
-                        Ok(rule) => workbench.store_rule(scope, rule, cx),
-                        Err(error) => {
-                            workbench.status = format!("过滤规则无效：{error}");
-                            cx.notify();
-                        }
-                    },
-                    Err(error) => {
-                        workbench.status = error;
-                        cx.notify();
-                    }
-                });
-            }
-            Ok(Ok(None)) => {}
-            Ok(Err(error)) => {
-                let _ = this.update(cx, |workbench, cx| {
-                    workbench.status = format!("无法选择过滤目录：{error}");
-                    cx.notify();
-                });
-            }
-            Err(error) => {
-                let _ = this.update(cx, |workbench, cx| {
-                    workbench.status = format!("目录选择器已关闭：{error}");
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
-
-    fn store_rule(&mut self, scope: RuleScope, rule: FilterRule, cx: &mut Context<Self>) {
-        match scope {
-            RuleScope::Global => upsert_rule(&mut self.settings.global_rules, rule),
-            RuleScope::Project => {
-                if self.project.is_none() {
-                    return;
-                }
-                upsert_rule(&mut self.project_settings.rules, rule);
-            }
+        match editor.scope {
+            RuleScope::Global => self.settings.global_rules.push(rule),
+            RuleScope::Project => self.project_settings.rules.push(rule),
         }
+        self.rule_editor = None;
+        self.settings_notes.clear();
+        self.rule_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
         self.rebuild_project(cx);
+        cx.notify();
     }
 
     fn remove_rule(&mut self, scope: RuleScope, index: usize, cx: &mut Context<Self>) {
@@ -1042,7 +1110,24 @@ impl Workbench {
                 }
             }
         }
+        self.settings_notes.clear();
         self.rebuild_project(cx);
+        cx.notify();
+    }
+
+    fn reorder_rule(&mut self, scope: RuleScope, from: usize, to: usize, cx: &mut Context<Self>) {
+        let moved = match scope {
+            RuleScope::Global => move_rule(&mut self.settings.global_rules, from, to),
+            RuleScope::Project if self.project.is_some() => {
+                move_rule(&mut self.project_settings.rules, from, to)
+            }
+            RuleScope::Project => false,
+        };
+        if moved {
+            self.settings_notes.clear();
+            self.rebuild_project(cx);
+            cx.notify();
+        }
     }
 
     /// Panel sizes are persisted immediately after a drag; they are not part of the dialog draft.
@@ -1076,6 +1161,8 @@ impl Workbench {
         let Some(project) = self.project.as_ref() else {
             return;
         };
+        self.filter_request += 1;
+        let filter_request = self.filter_request;
         let root = project.root.clone();
         let global_rules = self.settings.global_rules.clone();
         let project_rules = self.project_settings.rules.clone();
@@ -1088,7 +1175,8 @@ impl Workbench {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |workbench, cx| {
-                if generation != workbench.generation {
+                if generation != workbench.generation || filter_request != workbench.filter_request
+                {
                     return;
                 }
                 match result {
@@ -1520,11 +1608,12 @@ impl Workbench {
             .child(
                 div()
                     .flex()
-                    .gap_2()
+                    .gap_3()
                     .child(
                         theme_choice(
                             "theme-system",
                             "跟随系统",
+                            "自动适应系统外观",
                             preference == ThemePreference::System,
                             theme,
                         )
@@ -1536,6 +1625,7 @@ impl Workbench {
                         theme_choice(
                             "theme-light",
                             "浅色",
+                            "始终使用浅色主题",
                             preference == ThemePreference::Light,
                             theme,
                         )
@@ -1547,6 +1637,7 @@ impl Workbench {
                         theme_choice(
                             "theme-dark",
                             "深色",
+                            "始终使用深色主题",
                             preference == ThemePreference::Dark,
                             theme,
                         )
@@ -1559,24 +1650,28 @@ impl Workbench {
                 div()
                     .text_size(px(11.5))
                     .text_color(rgb(theme.muted))
-                    .child("选择后立即预览整个工作台；“应用”或“确定”才保存，“取消”恢复原主题。"),
+                    .child("预览在整个工作台立即生效；点击“应用”或“确定”后保存，取消则还原。"),
             )
             .child(div().h(px(1.)).w_full().bg(rgb(theme.border)))
             .child(section_title("工作台布局", theme))
             .child(
                 div()
                     .text_size(px(11.5))
+                    .line_height(relative(1.55))
                     .text_color(rgb(theme.muted))
-                    .child("Project 栏宽度与底部工具区高度通过拖动边界调整并自动保存在本机，不在此重复提供表单。"),
+                    .child("Project 栏宽度和底部工具区高度可通过拖动边界调整，并在拖动结束后自动保存在本机。打开的项目、标签及目录展开状态不会保存到设置中。"),
             )
             .into_any_element()
     }
 
     fn render_settings_visibility(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme();
-        let project_rules = self.project_settings.rules.clone();
-        let global_rules = self.settings.global_rules.clone();
         let project_open = self.project.is_some();
+        let project_title = self
+            .project
+            .as_ref()
+            .map(|project| format!("当前项目 · {}", project.name))
+            .unwrap_or_else(|| "当前项目".to_owned());
         div()
             .flex()
             .flex_col()
@@ -1585,82 +1680,246 @@ impl Workbench {
                 div()
                     .text_size(px(11.5))
                     .text_color(rgb(theme.muted))
-                    .child("仅影响 Project 树 · 项目规则覆盖全局规则 · 同组从上到下，最后匹配者生效。"),
+                    .child(
+                        "仅影响 Project 树 · 项目规则覆盖全局规则 · 同组从上到下，最后匹配者生效。",
+                    ),
             )
             .child(section_title("规则来源（只读）", theme))
             .child(read_only_row(
-                "内置隐藏：target、build、out、.gradle、.idea、node_modules；.git/ 与 .x-idea/ 始终保护",
+                "内置隐藏：target、build、out、.gradle、.idea、node_modules",
                 theme,
             ))
             .child(read_only_row(
-                "项目根 .gitignore：参与基础判定，不在此编辑",
+                "保护目录：.git/ 与 .x-idea/ 始终隐藏，显示规则也不能解除保护",
+                theme,
+            ))
+            .child(read_only_row(
+                "项目根 .gitignore：作为树的基础判定，不能在此编辑",
                 theme,
             ))
             .child(div().h(px(1.)).w_full().bg(rgb(theme.border)))
+            .child(self.render_rule_group("全局规则", RuleScope::Global, true, cx))
+            .child(div().h(px(1.)).w_full().bg(rgb(theme.border)))
+            .child(self.render_rule_group(&project_title, RuleScope::Project, project_open, cx))
+            .into_any_element()
+    }
+
+    fn render_rule_group(
+        &self,
+        title: &str,
+        scope: RuleScope,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme();
+        let rules = match scope {
+            RuleScope::Global => self.settings.global_rules.clone(),
+            RuleScope::Project => self.project_settings.rules.clone(),
+        };
+        let global_rules = self.settings.global_rules.clone();
+        let project_rules = self.project_settings.rules.clone();
+        let editing = self.rule_editor.is_some_and(|editor| editor.scope == scope);
+        let mut group = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .when(!enabled, |group| group.opacity(0.55))
             .child(
                 div()
                     .flex()
-                    .flex_col()
+                    .items_center()
+                    .child(section_title(title.to_owned(), theme))
+                    .child(div().flex_1())
+                    .child(div().text_size(px(11.)).text_color(rgb(theme.muted)).child(
+                        if enabled {
+                            "拖动排序"
+                        } else {
+                            "不可编辑"
+                        },
+                    )),
+            );
+        if !enabled {
+            return group
+                .child(
+                    read_only_row("未打开项目：打开项目后才能添加或修改项目规则。", theme)
+                        .text_color(rgb(theme.disabled)),
+                )
+                .into_any_element();
+        }
+        if rules.is_empty() && !editing {
+            group = group.child(div().text_color(rgb(theme.muted)).child("暂无规则"));
+        }
+        for (index, rule) in rules.into_iter().enumerate() {
+            let effect = rule_effect(scope.settings_scope(), index, &global_rules, &project_rules);
+            let action = match rule.action {
+                RuleAction::Show => "显示",
+                RuleAction::Hide => "隐藏",
+            };
+            let drag = RuleDrag {
+                scope,
+                index,
+                label: format!("{action}  {}", rule.path),
+                background: theme.raised,
+                border: theme.border_strong,
+                text: theme.text,
+            };
+            let row = div()
+                .id(format!("rule-row-{}-{index}", scope.label()))
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_2()
+                .rounded_sm()
+                .border_1()
+                .border_color(rgb(theme.border))
+                .bg(rgb(theme.raised))
+                .when(effect != RuleEffect::Current, |row| row.opacity(0.58))
+                .drag_over::<RuleDrag>(move |style, dragged, _, _| {
+                    if dragged.scope == scope {
+                        style.bg(rgb(theme.accent_soft))
+                    } else {
+                        style
+                    }
+                })
+                .on_drop(cx.listener(move |this, dragged: &RuleDrag, _, cx| {
+                    if dragged.scope == scope {
+                        this.reorder_rule(scope, dragged.index, index, cx);
+                    }
+                }))
+                .child(rule_action_tag(action, rule.action, theme))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(11.5))
+                        .child(rule.path.to_string()),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(theme.muted))
+                        .child(effect.label()),
+                )
+                .child(
+                    div()
+                        .id(format!("drag-rule-{}-{index}", scope.label()))
+                        .px_1()
+                        .cursor_move()
+                        .text_color(rgb(theme.muted))
+                        .child("≡")
+                        .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone())),
+                )
+                .child(
+                    action_button(
+                        format!("remove-rule-{}-{index}", scope.label()),
+                        "删除",
+                        theme,
+                    )
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.remove_rule(scope, index, cx)),
+                    ),
+                );
+            group = group.child(row);
+        }
+        if editing {
+            group
+                .child(self.render_rule_editor(scope, cx))
+                .into_any_element()
+        } else {
+            group
+                .child(
+                    action_button(
+                        format!("add-rule-{}", scope.label()),
+                        format!("＋ 添加{}规则", scope.label()),
+                        theme,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.begin_rule_edit(scope, RuleAction::Hide, window, cx)
+                    })),
+                )
+                .into_any_element()
+        }
+    }
+
+    fn render_rule_editor(&self, scope: RuleScope, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme();
+        let editor = self.rule_editor.expect("rule editor is visible");
+        let input = self.rule_input.read(cx).value().to_string();
+        let existing = match scope {
+            RuleScope::Global => &self.settings.global_rules,
+            RuleScope::Project => &self.project_settings.rules,
+        };
+        let validation =
+            (!input.trim().is_empty()).then(|| build_rule(&input, editor.action, existing));
+        let can_add = matches!(validation, Some(Ok(_)));
+        let error = validation
+            .and_then(Result::err)
+            .map(|error| error.to_string());
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(theme.selected_border))
+            .bg(rgb(theme.accent_soft))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
                     .gap_2()
-                    .child(section_title("添加规则", theme))
                     .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                action_button("add-global-hide", "全局隐藏", theme).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.add_rule(RuleScope::Global, RuleAction::Hide, cx)
-                                    }),
-                                ),
-                            )
-                            .child(
-                                action_button("add-global-show", "全局显示", theme).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.add_rule(RuleScope::Global, RuleAction::Show, cx)
-                                    }),
-                                ),
-                            )
-                            .when(project_open, |row| {
-                                row.child(
-                                    action_button("add-project-hide", "项目隐藏", theme).on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            this.add_rule(RuleScope::Project, RuleAction::Hide, cx)
-                                        }),
-                                    ),
-                                )
-                                .child(
-                                    action_button("add-project-show", "项目显示", theme).on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            this.add_rule(RuleScope::Project, RuleAction::Show, cx)
-                                        }),
-                                    ),
-                                )
-                            })
-                            .when(!project_open, |row| {
-                                row.child(
-                                    div()
-                                        .text_color(rgb(theme.disabled))
-                                        .child("未打开项目：项目规则不可编辑"),
-                                )
-                            }),
+                        toggle_button(
+                            format!("rule-hide-{}", scope.label()),
+                            "隐藏",
+                            editor.action == RuleAction::Hide,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_rule_action(RuleAction::Hide, cx)
+                        })),
+                    )
+                    .child(
+                        toggle_button(
+                            format!("rule-show-{}", scope.label()),
+                            "显示",
+                            editor.action == RuleAction::Show,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_rule_action(RuleAction::Show, cx)
+                        })),
+                    )
+                    .child(div().flex_1().child(Input::new(&self.rule_input)))
+                    .child(if can_add {
+                        action_button(format!("confirm-rule-{}", scope.label()), "添加", theme)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_rule(window, cx)
+                            }))
+                            .into_any_element()
+                    } else {
+                        disabled_action_button("添加", theme).into_any_element()
+                    })
+                    .child(
+                        action_button(format!("cancel-rule-{}", scope.label()), "取消", theme)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cancel_rule_edit(window, cx)
+                            })),
                     ),
             )
-            .child(rule_group(
-                "全局规则",
-                RuleScope::Global,
-                global_rules,
-                theme,
-                cx,
-            ))
-            .child(rule_group(
-                "当前项目规则",
-                RuleScope::Project,
-                project_rules,
-                theme,
-                cx,
-            ))
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(if error.is_some() {
+                        theme.error
+                    } else {
+                        theme.muted
+                    }))
+                    .child(error.unwrap_or_else(|| {
+                        "相对项目根；支持 *、?、**、[]；区分大小写。显示具体后代时只露出可确定的祖先。".to_owned()
+                    })),
+            )
             .into_any_element()
     }
 
@@ -1718,6 +1977,8 @@ impl Workbench {
             SettingsPage::Appearance => self.render_settings_appearance(cx),
             SettingsPage::FileVisibility => self.render_settings_visibility(cx),
         };
+        let dirty = self.settings_dirty();
+        let saving = self.settings_saving;
 
         div()
             .absolute()
@@ -1753,9 +2014,25 @@ impl Workbench {
                                     .child(format!(" — {project_name}")),
                             )
                             .child(div().flex_1())
-                            .child(icon_button("settings-close", IconName::X, theme).on_click(
-                                cx.listener(|this, _, _, cx| this.request_close_settings(cx)),
-                            )),
+                            .child(if saving {
+                                div()
+                                    .w(px(28.))
+                                    .h(px(28.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(rgb(theme.disabled))
+                                    .child(IconName::X)
+                                    .into_any_element()
+                            } else {
+                                icon_button("settings-close", IconName::X, theme)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.request_close_settings(cx)
+                                        }),
+                                    )
+                                    .into_any_element()
+                            }),
                     )
                     .child(
                         div()
@@ -1789,7 +2066,11 @@ impl Workbench {
                                     .children(self.settings_notes.iter().map(|note| {
                                         div()
                                             .text_size(px(11.5))
-                                            .text_color(rgb(theme.warning))
+                                            .text_color(rgb(if note.contains("失败") {
+                                                theme.error
+                                            } else {
+                                                theme.muted
+                                            }))
                                             .child(note.clone())
                                     })),
                             ),
@@ -1812,15 +2093,37 @@ impl Workbench {
                             )
                             .child(div().flex_1())
                             .child(self.render_settings_confirm(cx))
-                            .child(action_button("确定", "确定", theme).on_click(
-                                cx.listener(|this, _, _, cx| this.apply_settings(true, cx)),
-                            ))
-                            .child(action_button("取消", "取消", theme).on_click(
-                                cx.listener(|this, _, _, cx| this.request_close_settings(cx)),
-                            ))
-                            .child(action_button("应用", "应用", theme).on_click(
-                                cx.listener(|this, _, _, cx| this.apply_settings(false, cx)),
-                            )),
+                            .child(if saving {
+                                disabled_action_button("确定", theme).into_any_element()
+                            } else {
+                                primary_action_button("settings-ok", "确定", theme)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.apply_settings(true, cx)),
+                                    )
+                                    .into_any_element()
+                            })
+                            .child(if saving {
+                                disabled_action_button("取消", theme).into_any_element()
+                            } else {
+                                action_button("settings-cancel", "取消", theme)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.request_close_settings(cx)
+                                        }),
+                                    )
+                                    .into_any_element()
+                            })
+                            .child(if dirty && !saving {
+                                action_button("settings-apply", "应用", theme)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.apply_settings(false, cx)
+                                        }),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                disabled_action_button("应用", theme).into_any_element()
+                            }),
                     ),
             )
             .into_any_element()
@@ -2349,6 +2652,8 @@ fn action_button(
         .px_2()
         .py_1()
         .rounded_sm()
+        .border_1()
+        .border_color(rgb(theme.border_strong))
         .bg(rgb(theme.raised))
         .hover(move |button| button.bg(rgb(theme.hover)))
         .active(|button| button.opacity(0.8))
@@ -2356,27 +2661,130 @@ fn action_button(
         .child(label.into())
 }
 
-fn theme_choice(
+fn primary_action_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    theme: WorkbenchTheme,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px_3()
+        .py_1()
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(theme.accent))
+        .bg(rgb(theme.accent))
+        .text_color(rgb(0xffffff))
+        .hover(|button| button.opacity(0.9))
+        .active(|button| button.opacity(0.8))
+        .cursor_pointer()
+        .child(label.into())
+}
+
+fn disabled_action_button(label: impl Into<SharedString>, theme: WorkbenchTheme) -> Div {
+    div()
+        .px_2()
+        .py_1()
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(theme.border))
+        .bg(rgb(theme.raised))
+        .text_color(rgb(theme.disabled))
+        .opacity(0.62)
+        .child(label.into())
+}
+
+fn toggle_button(
     id: impl Into<ElementId>,
     label: &'static str,
     selected: bool,
     theme: WorkbenchTheme,
 ) -> Stateful<Div> {
+    action_button(id, label, theme).when(selected, |button| {
+        button
+            .border_color(rgb(theme.accent))
+            .bg(rgb(theme.accent_soft))
+            .text_color(rgb(theme.accent))
+    })
+}
+
+fn theme_choice(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    description: &'static str,
+    selected: bool,
+    theme: WorkbenchTheme,
+) -> Stateful<Div> {
     div()
         .id(id)
-        .px_2()
-        .py_1()
-        .rounded_sm()
+        .flex()
+        .flex_1()
+        .h(px(82.))
+        .p_3()
+        .rounded_md()
         .border_1()
         .border_color(rgb(if selected {
             theme.accent
         } else {
             theme.border_strong
         }))
-        .when(selected, |choice| choice.bg(rgb(theme.accent_soft)))
+        .bg(rgb(if selected {
+            theme.accent_soft
+        } else {
+            theme.raised
+        }))
         .hover(move |choice| choice.bg(rgb(theme.hover)))
         .cursor_pointer()
-        .child(label)
+        .child(
+            div()
+                .mt(px(1.))
+                .w(px(14.))
+                .h(px(14.))
+                .rounded_full()
+                .border_1()
+                .border_color(rgb(if selected { theme.accent } else { theme.muted }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(selected, |radio| {
+                    radio.child(
+                        div()
+                            .w(px(6.))
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(rgb(theme.accent)),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .ml_2()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().font_weight(FontWeight::MEDIUM).child(label))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(theme.muted))
+                        .child(description),
+                ),
+        )
+}
+
+fn rule_action_tag(action: &'static str, value: RuleAction, theme: WorkbenchTheme) -> Div {
+    let (background, color) = match value {
+        RuleAction::Show => (theme.accent_soft, theme.accent),
+        RuleAction::Hide => (theme.hover, theme.error),
+    };
+    div()
+        .px_2()
+        .py(px(2.))
+        .rounded_sm()
+        .bg(rgb(background))
+        .text_size(px(10.5))
+        .text_color(rgb(color))
+        .child(action)
 }
 
 fn file_icon_badge(icon: FileIconKind, expanded: bool, theme: WorkbenchTheme) -> AnyElement {
@@ -2429,41 +2837,6 @@ fn file_icon_badge(icon: FileIconKind, expanded: bool, theme: WorkbenchTheme) ->
         .into_any_element()
 }
 
-fn rule_group(
-    title: &'static str,
-    scope: RuleScope,
-    rules: Vec<FilterRule>,
-    theme: WorkbenchTheme,
-    cx: &mut Context<Workbench>,
-) -> AnyElement {
-    let empty = rules.is_empty();
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .child(title)
-        .when(empty, |group| {
-            group.child(div().text_color(rgb(theme.muted)).child("暂无规则"))
-        })
-        .children(rules.into_iter().enumerate().map(|(index, rule)| {
-            let action = match rule.action {
-                RuleAction::Show => "显示",
-                RuleAction::Hide => "隐藏",
-            };
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(div().flex_1().child(format!("{action}  {}", rule.path)))
-                .child(
-                    action_button(format!("remove-rule-{title}-{index}"), "移除", theme).on_click(
-                        cx.listener(move |this, _, _, cx| this.remove_rule(scope, index, cx)),
-                    ),
-                )
-        }))
-        .into_any_element()
-}
-
 fn unavailable_reason(reason: PreviewUnavailableReason) -> String {
     match reason {
         PreviewUnavailableReason::TooLarge { size, limit } => {
@@ -2473,14 +2846,6 @@ fn unavailable_reason(reason: PreviewUnavailableReason) -> String {
         PreviewUnavailableReason::UnsupportedEncoding => {
             "文件不是 UTF-8 编码；当前预览不进行有损转换。".to_owned()
         }
-    }
-}
-
-fn upsert_rule(rules: &mut Vec<FilterRule>, rule: FilterRule) {
-    if let Some(existing) = rules.iter_mut().find(|existing| existing.path == rule.path) {
-        *existing = rule;
-    } else {
-        rules.push(rule);
     }
 }
 
