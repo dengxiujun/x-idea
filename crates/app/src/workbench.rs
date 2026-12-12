@@ -1604,6 +1604,8 @@ impl Workbench {
             .w(px(238.))
             .flex_none()
             .h_full()
+            .min_h(px(0.))
+            .overflow_scrollbar()
             .px_2()
             .py_2()
             .bg(rgb(theme.raised))
@@ -2121,6 +2123,7 @@ impl Workbench {
                             .flex()
                             .flex_1()
                             .min_h(px(0.))
+                            .overflow_hidden()
                             .child(self.render_settings_nav(cx))
                             .child(
                                 div()
@@ -2128,6 +2131,7 @@ impl Workbench {
                                     .flex()
                                     .flex_col()
                                     .flex_1()
+                                    .min_w(px(0.))
                                     .min_h(px(0.))
                                     .p_4()
                                     .gap_2()
@@ -2212,16 +2216,19 @@ impl Workbench {
                         SettingsResizeEdge::Right,
                         dialog_width,
                         dialog_height,
+                        theme,
                     ))
                     .child(settings_resize_handle(
                         SettingsResizeEdge::Bottom,
                         dialog_width,
                         dialog_height,
+                        theme,
                     ))
                     .child(settings_resize_handle(
                         SettingsResizeEdge::BottomRight,
                         dialog_width,
                         dialog_height,
+                        theme,
                     )),
             )
             .into_any_element()
@@ -2740,7 +2747,12 @@ fn sync_scrollbar_theme(cx: &mut Context<Workbench>, kind: ThemeKind) {
     });
 }
 
-fn settings_resize_handle(edge: SettingsResizeEdge, width: f32, height: f32) -> Stateful<Div> {
+fn settings_resize_handle(
+    edge: SettingsResizeEdge,
+    width: f32,
+    height: f32,
+    theme: WorkbenchTheme,
+) -> Stateful<Div> {
     let start = Rc::new(Cell::new(None));
     let drag = SettingsResizeDrag {
         edge,
@@ -2756,14 +2768,14 @@ fn settings_resize_handle(edge: SettingsResizeEdge, width: f32, height: f32) -> 
             handle
                 .top(px(8.))
                 .right_0()
-                .bottom(px(12.))
+                .bottom(px(20.))
                 .w(px(7.))
                 .cursor_ew_resize()
         })
         .when(edge == SettingsResizeEdge::Bottom, |handle| {
             handle
                 .left(px(8.))
-                .right(px(12.))
+                .right(px(20.))
                 .bottom_0()
                 .h(px(7.))
                 .cursor_ns_resize()
@@ -2772,9 +2784,17 @@ fn settings_resize_handle(edge: SettingsResizeEdge, width: f32, height: f32) -> 
             handle
                 .right_0()
                 .bottom_0()
-                .w(px(14.))
-                .h(px(14.))
+                .w(px(20.))
+                .h(px(20.))
+                .flex()
+                .items_end()
+                .justify_end()
+                .pr(px(3.))
+                .pb(px(2.))
+                .text_size(px(12.))
+                .text_color(rgb(theme.muted))
                 .cursor_nwse_resize()
+                .child("⌟")
         })
         .on_drag(drag, move |drag, _, window, cx| {
             drag.start.set(Some(window.mouse_position()));
