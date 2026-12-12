@@ -25,10 +25,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use x_idea_workspace::{
     DirectoryEntry, NodeKind, NormalizedPath, Preview, PreviewContent, PreviewMetadata,
-    PreviewUnavailableReason, Project, ProjectSettings, ProjectSettingsStore, RuleAction,
-    SettingsStore, ThemePreference, WatchBatch, WatchSuppression, WorkspaceSettings,
-    WorkspaceWatcher, load_preview,
+    PreviewUnavailableReason, Project, ProjectSettings, ProjectSettingsStore, RecentProject,
+    RecentProjects, RecentProjectsLoad, RecentProjectsStore, RuleAction, SettingsStore,
+    ThemePreference, WatchBatch, WatchSuppression, WorkspaceSettings, WorkspaceWatcher,
+    load_preview,
 };
+
+/// Which of the two application surfaces the single window shows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WorkbenchView {
+    Welcome,
+    Project,
+}
 
 /// Pages that exist in the dialog. Everything else is a disabled placeholder in the nav.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -50,6 +58,15 @@ impl SettingsPage {
 const UNAVAILABLE_CATEGORIES: &[&str] = &["快捷键", "插件", "版本控制", "工具", "高级设置"];
 
 pub struct Workbench {
+    view: WorkbenchView,
+    recent_store: Option<RecentProjectsStore>,
+    recent: RecentProjects,
+    recent_unavailable: BTreeSet<PathBuf>,
+    recent_status: Option<String>,
+    recent_check_request: u64,
+    welcome_search: Entity<InputState>,
+    _welcome_search_subscription: Subscription,
+    recent_menu: Option<PathBuf>,
     project: Option<ProjectView>,
     tabs: PreviewTabs,
     preview: PreviewView,
@@ -246,6 +263,14 @@ impl Workbench {
             }
         });
         let settings_store = SettingsStore::for_x_idea().ok();
+        let recent_store = RecentProjectsStore::for_x_idea().ok();
+        let welcome_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索最近项目"));
+        let welcome_search_subscription =
+            cx.subscribe(&welcome_search, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
         let settings = WorkspaceSettings::default();
         let status = match &settings_store {
             Some(_) => "准备就绪 · 请选择项目目录".to_owned(),
@@ -275,7 +300,16 @@ impl Workbench {
                 }
             });
 
-        let workbench = Self {
+        let mut workbench = Self {
+            view: WorkbenchView::Welcome,
+            recent_store,
+            recent: RecentProjects::default(),
+            recent_unavailable: BTreeSet::new(),
+            recent_status: None,
+            recent_check_request: 0,
+            welcome_search,
+            _welcome_search_subscription: welcome_search_subscription,
+            recent_menu: None,
             project: None,
             tabs: PreviewTabs::default(),
             preview: PreviewView::Empty,
@@ -334,6 +368,7 @@ impl Workbench {
                 })
                 .detach();
         }
+        workbench.load_recent_projects(cx);
         workbench
     }
 
@@ -419,10 +454,9 @@ impl Workbench {
         .detach();
     }
 
-    fn begin_open_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    /// Drops everything that belongs to the open project; the window, theme and settings stay.
+    fn release_project(&mut self) {
         self.generation += 1;
-        let generation = self.generation;
-        self.status = format!("正在打开 {}…", path.display());
         self.settings_open = false;
         self.settings_session = None;
         self.settings_confirm_discard = false;
@@ -441,6 +475,150 @@ impl Workbench {
         self.watch_sender = None;
         self.watch_suppression = None;
         self.watch_task = None;
+    }
+
+    /// Leaves the workbench for the welcome screen, releasing the project and its watcher.
+    fn close_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project.is_none() {
+            return;
+        }
+        self.release_project();
+        self.view = WorkbenchView::Welcome;
+        self.recent_menu = None;
+        self.status = "准备就绪 · 请选择项目目录".to_owned();
+        self.welcome_search.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        self.refresh_recent_availability(cx);
+        cx.notify();
+    }
+
+    fn load_recent_projects(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.recent_store.clone() else {
+            self.recent_status = Some("最近项目目录不可用，本次记录不会保存。".to_owned());
+            return;
+        };
+        let task = cx
+            .background_executor()
+            .spawn(async move { store.load().map_err(|error| error.to_string()) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |workbench, cx| {
+                workbench.apply_loaded_recent(result, cx)
+            });
+        })
+        .detach();
+    }
+
+    fn apply_loaded_recent(
+        &mut self,
+        result: Result<RecentProjectsLoad, String>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(load) => {
+                self.recent = load.projects;
+                self.recent_status = load.recovered_backup.map(|backup| {
+                    format!("最近项目记录已重置；损坏文件备份到 {}", backup.display())
+                });
+            }
+            Err(error) => {
+                self.recent = RecentProjects::default();
+                self.recent_status = Some(format!("最近项目读取失败：{error}"));
+            }
+        }
+        self.refresh_recent_availability(cx);
+        cx.notify();
+    }
+
+    /// Directory checks run off the UI thread; a stale answer never overwrites a newer one.
+    fn refresh_recent_availability(&mut self, cx: &mut Context<Self>) {
+        self.recent_check_request += 1;
+        let request = self.recent_check_request;
+        if self.recent.projects.is_empty() {
+            self.recent_unavailable.clear();
+            return;
+        }
+        let paths = self
+            .recent
+            .projects
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect::<Vec<_>>();
+        let task = cx.background_executor().spawn(async move {
+            paths
+                .into_iter()
+                .filter(|path| !path.is_dir())
+                .collect::<BTreeSet<PathBuf>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let unavailable = task.await;
+            let _ = this.update(cx, |workbench, cx| {
+                if request != workbench.recent_check_request {
+                    return;
+                }
+                if workbench.recent_unavailable != unavailable {
+                    workbench.recent_unavailable = unavailable;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Only a successful open is recorded, and it refreshes the entry instead of duplicating it.
+    fn record_recent_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let opened_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or_default();
+        self.recent.record(path, opened_at);
+        if let Some(entry) = self.recent.projects.first() {
+            let opened = entry.path.clone();
+            self.recent_unavailable.remove(&opened);
+        }
+        self.persist_recent(cx);
+    }
+
+    fn persist_recent(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.recent_store.clone() else {
+            return;
+        };
+        let projects = self.recent.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { store.save(&projects).map_err(|error| error.to_string()) })
+                .await;
+            if let Err(error) = result {
+                let _ = this.update(cx, |workbench, cx| {
+                    workbench.recent_status = Some(format!("最近项目保存失败：{error}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn remove_recent_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.recent_menu = None;
+        if self.recent.remove(&path) {
+            self.recent_unavailable.remove(&path);
+            self.persist_recent(cx);
+        }
+        cx.notify();
+    }
+
+    fn open_recent_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.recent_menu = None;
+        self.begin_open_project(path, cx);
+        cx.notify();
+    }
+
+    fn begin_open_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.release_project();
+        let generation = self.generation;
+        self.status = format!("正在打开 {}…", path.display());
         let global_rules = self.settings.global_rules.clone();
         let picked = path.clone();
         let task = cx.background_executor().spawn(async move {
@@ -510,6 +688,7 @@ impl Workbench {
                         expanded.insert(root.clone());
                         workbench.project_settings_store = Some(project_settings_store);
                         workbench.project_settings = project_settings;
+                        let opened_root = root.clone();
                         workbench.project = Some(ProjectView {
                             project,
                             root,
@@ -521,6 +700,8 @@ impl Workbench {
                             errors: HashMap::new(),
                             requests: HashMap::new(),
                         });
+                        workbench.view = WorkbenchView::Project;
+                        workbench.record_recent_project(opened_root, cx);
                         workbench.status = "项目目录已打开 · 文件树按需加载".to_owned();
                         workbench.start_watching(watcher, cx);
                     }
@@ -1371,6 +1552,23 @@ impl Workbench {
         let disabled = [
             "Edit", "View", "Navigate", "Code", "Run", "Tools", "Git", "Window", "Help",
         ];
+        let close_item = div()
+            .id("menu-close-project")
+            .h(px(24.))
+            .px_2()
+            .flex()
+            .items_center()
+            .rounded_sm()
+            .when(self.project.is_some(), |item| {
+                item.hover(move |item| item.bg(rgb(theme.hover)))
+                    .cursor_pointer()
+                    .child("File · Close Project")
+                    .on_click(cx.listener(|this, _, window, cx| this.close_project(window, cx)))
+            })
+            .when(self.project.is_none(), |item| {
+                item.text_color(rgb(theme.disabled))
+                    .child("File · Close Project")
+            });
         div()
             .flex()
             .items_center()
@@ -1397,6 +1595,7 @@ impl Workbench {
                         this.open_project(cx);
                     })),
             )
+            .child(close_item)
             .children(disabled.into_iter().map(|label| {
                 div()
                     .h(px(24.))
@@ -2035,6 +2234,440 @@ impl Workbench {
             .into_any_element()
     }
 
+    fn welcome_query(&self, cx: &Context<Self>) -> String {
+        self.welcome_search.read(cx).value().trim().to_lowercase()
+    }
+
+    fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme();
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(theme.background))
+            .text_color(rgb(theme.text))
+            .on_modifiers_changed(
+                cx.listener(|this, event, _, cx| this.handle_modifiers(event, cx)),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(40.))
+                    .flex_none()
+                    .bg(rgb(theme.background))
+                    .border_b_1()
+                    .border_color(rgb(theme.border))
+                    .child(div().absolute().inset_0().child(titlebar_drag_region()))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(rgb(theme.muted))
+                            .child("Welcome to X IDEA"),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .right_0()
+                            .top_0()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .child(window_buttons(theme)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_hidden()
+                    .child(self.render_welcome_nav(cx))
+                    .child(self.render_welcome_main(cx)),
+            )
+            .into_any_element()
+    }
+
+    fn render_welcome_nav(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme();
+        let mut nav = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w(px(234.))
+            .flex_none()
+            .min_h(px(0.))
+            .overflow_scrollbar()
+            .px_2()
+            .py_3()
+            .bg(rgb(theme.raised))
+            .border_r_1()
+            .border_color(rgb(theme.border))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .pb_3()
+                    .child(
+                        div()
+                            .w(px(34.))
+                            .h(px(34.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_md()
+                            .bg(rgb(theme.accent))
+                            .text_color(rgb(0xffffff))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::BOLD)
+                            .child("XI"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("X IDEA"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme.muted))
+                                    .child(env!("CARGO_PKG_VERSION")),
+                            ),
+                    ),
+            )
+            .child(welcome_nav_item(
+                "▤".into(),
+                "项目",
+                true,
+                true,
+                theme,
+                None,
+            ));
+        for (glyph, label) in [
+            ("⎇", "从版本控制获取"),
+            ("✚", "新建项目"),
+            ("◈", "插件"),
+            ("☰", "学习"),
+        ] {
+            nav = nav.child(welcome_nav_item(
+                glyph.into(),
+                label,
+                false,
+                false,
+                theme,
+                Some("尚未提供"),
+            ));
+        }
+        nav.child(div().flex_1())
+            .child(
+                div()
+                    .id("welcome-settings")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(30.))
+                    .px_3()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(theme.border_strong))
+                    .bg(rgb(theme.background))
+                    .text_size(px(12.))
+                    .hover(move |item| item.bg(rgb(theme.hover)))
+                    .cursor_pointer()
+                    .child(IconName::Settings)
+                    .child("设置…")
+                    .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
+            )
+            .into_any_element()
+    }
+
+    fn render_welcome_main(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme();
+        let query = self.welcome_query(cx);
+        let rows = self
+            .recent
+            .projects
+            .iter()
+            .filter(|entry| {
+                query.is_empty()
+                    || entry.name().to_lowercase().contains(&query)
+                    || entry.path.to_string_lossy().to_lowercase().contains(&query)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let has_history = !self.recent.projects.is_empty();
+
+        let opening_status = (self.status.contains("失败")
+            || self.status.contains("无法")
+            || self.status.starts_with("正在打开"))
+        .then(|| self.status.clone());
+
+        let mut main = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .bg(rgb(theme.background))
+            .px_4()
+            .pt_4()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pb_3()
+                    .border_b_1()
+                    .border_color(rgb(theme.border))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .h(px(30.))
+                            .child(Input::new(&self.welcome_search)),
+                    )
+                    .child(disabled_action_button("新建项目", theme))
+                    .child(
+                        primary_action_button("welcome-open", "打开…", theme)
+                            .on_click(cx.listener(|this, _, _, cx| this.open_project(cx))),
+                    )
+                    .child(disabled_action_button("从 VCS 获取", theme)),
+            )
+            .when_some(opening_status, |main, status| {
+                let color = if status.contains("失败") || status.contains("无法") {
+                    theme.error
+                } else {
+                    theme.muted
+                };
+                main.child(
+                    div()
+                        .flex_none()
+                        .pt_2()
+                        .text_size(px(11.5))
+                        .text_color(rgb(color))
+                        .child(status),
+                )
+            });
+
+        if rows.is_empty() {
+            let (title, detail) = if has_history {
+                ("没有匹配的项目", "换一个关键词，或清除搜索后重试。")
+            } else {
+                (
+                    "还没有最近项目",
+                    "打开一个 Maven 或 Gradle 项目开始。打开过的项目会出现在这里，下次启动可以直接进入。",
+                )
+            };
+            main = main.child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .pb_8()
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(340.))
+                            .text_size(px(11.5))
+                            .line_height(relative(1.6))
+                            .text_color(rgb(theme.muted))
+                            .child(detail),
+                    )
+                    .when(!has_history, |empty| {
+                        empty.child(
+                            primary_action_button("welcome-empty-open", "打开项目…", theme)
+                                .on_click(cx.listener(|this, _, _, cx| this.open_project(cx))),
+                        )
+                    }),
+            );
+        } else {
+            let mut list = div()
+                .id("welcome-recent-scroll")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .pt_2()
+                .overflow_scrollbar();
+            for entry in rows {
+                let unavailable = self.recent_unavailable.contains(&entry.path);
+                let menu_open = self
+                    .recent_menu
+                    .as_ref()
+                    .is_some_and(|path| path == &entry.path);
+                list = list.child(self.render_recent_row(entry, unavailable, menu_open, cx));
+            }
+            main = main.child(list);
+        }
+
+        main.when_some(self.recent_status.clone(), |main, status| {
+            main.child(
+                div()
+                    .flex_none()
+                    .pt_2()
+                    .text_size(px(11.))
+                    .text_color(rgb(theme.muted))
+                    .child(status),
+            )
+        })
+        .into_any_element()
+    }
+
+    fn render_recent_row(
+        &self,
+        entry: RecentProject,
+        unavailable: bool,
+        menu_open: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme();
+        let path = entry.path.clone();
+        let name = entry.name();
+        let initials = welcome_initials(&name);
+        let tile = recent_tile_color(&name);
+        let row = div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id(format!("recent-row-{}", entry.path.display()))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .h(px(48.))
+                    .px_2()
+                    .rounded_md()
+                    .when(unavailable, |row| row.opacity(0.55))
+                    .hover(move |row| row.bg(rgb(theme.hover)))
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .w(px(32.))
+                            .h(px(32.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_md()
+                            .bg(rgb(tile))
+                            .text_color(rgb(0xffffff))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::BOLD)
+                            .child(initials),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(name.clone()),
+                                    )
+                                    .when(unavailable, |line| {
+                                        line.child(
+                                            div()
+                                                .px_1()
+                                                .rounded_sm()
+                                                .bg(rgb(theme.raised))
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(theme.muted))
+                                                .child("目录不可用"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme.muted))
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(display_path(&entry.path)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(format!("recent-menu-{}", entry.path.display()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(26.))
+                            .h(px(26.))
+                            .rounded_sm()
+                            .text_color(rgb(theme.muted))
+                            .hover(move |button| button.bg(rgb(theme.raised)))
+                            .child("⋮")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.recent_menu = if this.recent_menu.as_ref() == Some(&path) {
+                                    None
+                                } else {
+                                    Some(path.clone())
+                                };
+                                cx.stop_propagation();
+                                cx.notify();
+                            })),
+                    )
+                    .on_click(cx.listener({
+                        let path = entry.path.clone();
+                        move |this, _, _, cx| this.open_recent_project(path.clone(), cx)
+                    })),
+            )
+            .when(menu_open, |row| {
+                row.child(
+                    div().flex().justify_end().pb_1().child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .p_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(rgb(theme.border_strong))
+                            .bg(rgb(theme.background))
+                            .child(
+                                action_button(
+                                    format!("recent-remove-{}", entry.path.display()),
+                                    "从列表移除",
+                                    theme,
+                                )
+                                .on_click(cx.listener({
+                                    let path = entry.path.clone();
+                                    move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.remove_recent_project(path.clone(), cx)
+                                    }
+                                })),
+                            ),
+                    ),
+                )
+            });
+        row.into_any_element()
+    }
+
     fn render_settings(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme();
         let (group, page_title) = self.settings_page.breadcrumb();
@@ -2476,6 +3109,17 @@ impl Workbench {
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.view == WorkbenchView::Welcome {
+            return div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .on_key_down(cx.listener(|this, event, _, cx| this.handle_key_down(event, cx)))
+                .child(self.render_welcome(cx))
+                .when(self.settings_open, |root| {
+                    root.child(self.render_settings(window, cx))
+                });
+        }
         let theme = self.theme();
         let project_width = clamp_project_width(self.settings.ui.project_width);
         let bottom_height = clamp_bottom_height(self.settings.ui.bottom_height);
@@ -3081,6 +3725,80 @@ fn save_project(
     }
 }
 
+fn welcome_nav_item(
+    glyph: SharedString,
+    label: &'static str,
+    selected: bool,
+    enabled: bool,
+    theme: WorkbenchTheme,
+    tag: Option<&'static str>,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .h(px(30.))
+        .px_3()
+        .rounded_sm()
+        .text_size(px(12.5))
+        .when(selected, |item| {
+            item.bg(rgb(theme.accent_soft))
+                .text_color(rgb(theme.accent))
+                .font_weight(FontWeight::SEMIBOLD)
+        })
+        .when(!selected && enabled, |item| {
+            item.text_color(rgb(theme.text_dim))
+        })
+        .when(!enabled, |item| item.text_color(rgb(theme.disabled)))
+        .when(enabled, |item| {
+            item.cursor_pointer()
+                .hover(move |item| item.bg(rgb(theme.hover)))
+        })
+        .child(glyph)
+        .child(label)
+        .when_some(tag, |item, tag| {
+            item.child(div().flex_1()).child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(theme.disabled))
+                    .child(tag),
+            )
+        })
+}
+
+/// Two-character badge for a project tile: initials of separated words, otherwise the first runes.
+fn welcome_initials(name: &str) -> String {
+    let words = name
+        .split(['-', '_', ' ', '.'])
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>();
+    let initials = if words.len() >= 2 {
+        words
+            .iter()
+            .take(2)
+            .filter_map(|word| word.chars().next())
+            .collect::<String>()
+    } else {
+        words
+            .first()
+            .map(|word| word.chars().take(2).collect::<String>())
+            .unwrap_or_default()
+    };
+    if initials.is_empty() {
+        return "?".to_owned();
+    }
+    initials.to_uppercase()
+}
+
+/// Deterministic tile colour so a project keeps the same badge across restarts.
+fn recent_tile_color(name: &str) -> u32 {
+    const PALETTE: [u32; 6] = [0x6a7fd8, 0x3aa76d, 0xc4733a, 0x8a5fc0, 0x3b82c4, 0xb08a1f];
+    let hash = name.bytes().fold(0u32, |accumulated, byte| {
+        accumulated.wrapping_mul(31).wrapping_add(byte as u32)
+    });
+    PALETTE[(hash as usize) % PALETTE.len()]
+}
+
 fn section_title(label: impl Into<SharedString>, theme: WorkbenchTheme) -> Div {
     div()
         .text_size(px(12.5))
@@ -3155,4 +3873,27 @@ fn menu_placeholder(label: &'static str, theme: WorkbenchTheme) -> Div {
         .text_color(rgb(theme.disabled))
         .child(label)
         .child(div().flex_1().text_size(px(11.)).child("尚未提供"))
+}
+
+#[cfg(test)]
+mod welcome_tests {
+    use super::{recent_tile_color, welcome_initials};
+
+    #[test]
+    fn project_badges_use_word_initials_or_the_first_two_characters() {
+        assert_eq!(welcome_initials("chain-kit"), "CK");
+        assert_eq!(welcome_initials("gpui_kit"), "GK");
+        assert_eq!(welcome_initials("zed"), "ZE");
+        assert_eq!(welcome_initials("x"), "X");
+        assert_eq!(welcome_initials(""), "?");
+    }
+
+    #[test]
+    fn tile_colour_is_stable_per_project_name() {
+        assert_eq!(
+            recent_tile_color("chain-kit"),
+            recent_tile_color("chain-kit")
+        );
+        assert_ne!(recent_tile_color("chain-kit"), recent_tile_color("zed"));
+    }
 }
