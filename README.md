@@ -20,6 +20,15 @@ cargo test --workspace --locked
 
 Windows、macOS 和 Linux 均由 [Rust CI](.github/workflows/rust.yml) 做编译检查。构建通过不等于已完成 GUI 实机启动验证。
 
+macOS 上如需要应用菜单显示 `X IDEA`、并且不希望启动时拉起终端，请用打包脚本运行：
+
+```sh
+./scripts/bundle-macos.sh          # 或 ./scripts/bundle-macos.sh release
+open "dist/X IDEA.app"
+```
+
+`cargo run` 直接运行裸二进制时，应用菜单标题取自进程名（显示 `x-idea`）。
+
 ## 设计
 
 - [产品目标](goal-and-requirements.md)

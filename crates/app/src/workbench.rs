@@ -153,6 +153,7 @@ pub struct Workbench {
     watch_task: Option<Task<()>>,
     theme_kind: ThemeKind,
     _appearance_subscription: Subscription,
+    _activation_subscription: Subscription,
 }
 
 struct ProjectView {
@@ -361,6 +362,10 @@ impl Workbench {
                 }
             });
 
+        // The menu bar is application-wide but describes the active window.
+        let activation_subscription = cx.observe_window_activation(window, |workbench, _, cx| {
+            crate::menus::install(cx, workbench.project.is_some());
+        });
         let window_handle = window.window_handle();
         let mut workbench = Self {
             mode,
@@ -410,6 +415,7 @@ impl Workbench {
             watch_task: None,
             theme_kind,
             _appearance_subscription: appearance_subscription,
+            _activation_subscription: activation_subscription,
         };
         if let Some(store) = workbench.settings_store.clone() {
             // Settings are read off the UI thread: the window is usable with defaults meanwhile.
@@ -1284,6 +1290,10 @@ impl Workbench {
 
     fn handle_modifiers(&mut self, event: &ModifiersChangedEvent, cx: &mut Context<Self>) {
         let alt_only = event.modifiers.alt && event.modifiers.number_of_modifiers() == 1;
+        if cfg!(target_os = "macos") {
+            self.alt_pressed = false;
+            return;
+        }
         if alt_only {
             self.alt_pressed = true;
         } else if self.alt_pressed && !event.modifiers.alt {
@@ -1621,10 +1631,12 @@ impl Workbench {
             .border_b_1()
             .border_color(rgb(theme.border))
             .text_color(rgb(theme.text))
-            .child(
-                icon_button("main-menu", IconName::Menu, theme)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(cx))),
-            )
+            .when(!cfg!(target_os = "macos"), |header| {
+                header.child(
+                    icon_button("main-menu", IconName::Menu, theme)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(cx))),
+                )
+            })
             .child(project_pill)
             .child(branch_pill)
             .child(titlebar_drag_region())
@@ -1646,7 +1658,8 @@ impl Workbench {
 
     fn render_classic_menu(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme();
-        if !self.menu_open {
+        // macOS keeps these menus in the system menu bar instead of the window.
+        if !self.menu_open || cfg!(target_os = "macos") {
             return div().into_any_element();
         }
         let disabled = [
@@ -3218,8 +3231,77 @@ impl Render for Workbench {
                 .child(self.render_welcome(cx))
                 .when(self.settings_open, |root| {
                     root.child(self.render_settings(window, cx))
-                });
+                })
+                .into_any_element();
         }
+        self.render_workbench(window, cx)
+    }
+}
+
+/// A command issued from the native menu bar.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MenuCommand {
+    OpenProject,
+    CloseProject,
+    OpenSettings,
+    ToggleFullscreen,
+    Minimize,
+    Hide,
+    Quit,
+}
+
+impl Workbench {
+    /// Runs a native menu command. Menu actions are delivered while the active window is already
+    /// borrowed, so anything that needs the window is deferred to the end of the effect flush.
+    pub(crate) fn dispatch_menu(cx: &mut App, command: MenuCommand) {
+        match command {
+            MenuCommand::Quit => {
+                cx.quit();
+                return;
+            }
+            MenuCommand::Hide => {
+                cx.hide();
+                return;
+            }
+            _ => {}
+        }
+        cx.defer(move |cx| Self::run_menu_command(cx, command));
+    }
+
+    fn run_menu_command(cx: &mut App, command: MenuCommand) {
+        let Some(handle) = cx.active_window() else {
+            return;
+        };
+        let workbench = handle
+            .update(cx, |any_view, _, cx| {
+                let view = match any_view.downcast::<gpui_kit::base::Root>() {
+                    Ok(root) => root.read(cx).view().clone(),
+                    Err(any_view) => any_view,
+                };
+                view.downcast::<Workbench>().ok()
+            })
+            .ok()
+            .flatten();
+        let Some(workbench) = workbench else {
+            return;
+        };
+        let _ = handle.update(cx, |_, window, cx| match command {
+            MenuCommand::OpenProject => {
+                workbench.update(cx, |workbench, cx| workbench.open_project(cx));
+            }
+            MenuCommand::CloseProject => {
+                workbench.update(cx, |workbench, cx| workbench.close_project(window, cx));
+            }
+            MenuCommand::OpenSettings => {
+                workbench.update(cx, |workbench, cx| workbench.open_settings(cx));
+            }
+            MenuCommand::ToggleFullscreen => window.toggle_fullscreen(),
+            MenuCommand::Minimize => window.minimize_window(),
+            MenuCommand::Hide | MenuCommand::Quit => {}
+        });
+    }
+
+    fn render_workbench(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme();
         let project_width = clamp_project_width(self.settings.ui.project_width);
         let bottom_height = clamp_bottom_height(self.settings.ui.bottom_height);
@@ -3316,6 +3398,7 @@ impl Render for Workbench {
             .when(self.settings_open, |root| {
                 root.child(self.render_settings(window, cx))
             })
+            .into_any_element()
     }
 }
 
