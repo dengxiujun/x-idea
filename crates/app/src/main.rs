@@ -1,4 +1,5 @@
 mod file_icons;
+mod preview_tabs;
 mod theme;
 mod workbench;
 

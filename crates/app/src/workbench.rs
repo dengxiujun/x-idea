@@ -1,5 +1,7 @@
 use crate::file_icons::{FileIconKind, classify_file_icon};
+use crate::preview_tabs::PreviewTabs;
 use crate::theme::{ThemeKind, WorkbenchTheme, resolve_theme};
+use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::collections::{BTreeSet, HashMap};
@@ -15,7 +17,11 @@ use x_idea_workspace::{
 
 pub struct Workbench {
     project: Option<ProjectView>,
+    tabs: PreviewTabs,
     preview: PreviewView,
+    bottom_tool: Option<BottomTool>,
+    menu_open: bool,
+    alt_pressed: bool,
     settings_store: Option<SettingsStore>,
     settings: WorkspaceSettings,
     settings_open: bool,
@@ -37,7 +43,6 @@ pub struct Workbench {
 struct ProjectView {
     project: Arc<Project>,
     root: PathBuf,
-    display_root: PathBuf,
     name: String,
     children: HashMap<PathBuf, Vec<DirectoryEntry>>,
     expanded: BTreeSet<PathBuf>,
@@ -58,25 +63,40 @@ struct TreeRow {
     selected: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BottomTool {
+    Problems,
+    Build,
+    Terminal,
+}
+
+impl BottomTool {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Problems => "Problems",
+            Self::Build => "Build",
+            Self::Terminal => "Terminal",
+        }
+    }
+}
+
 #[derive(Default)]
 enum PreviewView {
     #[default]
     Empty,
-    Loading(PathBuf),
+    Loading,
     Text {
-        path: PathBuf,
         text: SharedString,
+        details: String,
     },
     Unavailable {
-        path: PathBuf,
         reason: String,
         details: String,
     },
     Error {
-        path: PathBuf,
         message: String,
     },
-    Deleted(PathBuf),
+    Deleted,
 }
 
 enum PreviewOutcome {
@@ -131,7 +151,11 @@ impl Workbench {
 
         Self {
             project: None,
+            tabs: PreviewTabs::default(),
             preview: PreviewView::Empty,
+            bottom_tool: None,
+            menu_open: false,
+            alt_pressed: false,
             settings_store,
             settings,
             settings_open: false,
@@ -210,7 +234,10 @@ impl Workbench {
         let generation = self.generation;
         self.status = format!("正在打开 {}…", path.display());
         self.settings_open = false;
+        self.menu_open = false;
+        self.tabs.clear();
         self.preview = PreviewView::Empty;
+        self.bottom_tool = None;
         self.project = None;
         // Stop the previous project's watcher thread instead of leaking it.
         if let Some(stop) = self.watch_stop.take() {
@@ -271,7 +298,6 @@ impl Workbench {
                         workbench.project = Some(ProjectView {
                             project,
                             root,
-                            display_root: path,
                             name,
                             children,
                             expanded,
@@ -523,10 +549,11 @@ impl Workbench {
     }
 
     fn preview_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.tabs.open(path.clone());
         self.preview_request += 1;
         let request = self.preview_request;
         let generation = self.generation;
-        self.preview = PreviewView::Loading(path.clone());
+        self.preview = PreviewView::Loading;
         cx.notify();
         let task_path = path.clone();
         let task = cx.background_executor().spawn(async move {
@@ -550,22 +577,74 @@ impl Workbench {
                 workbench.preview = match outcome {
                     PreviewOutcome::Loaded(preview) => match preview.content {
                         PreviewContent::Text { text, .. } => PreviewView::Text {
-                            path: preview.path,
                             text: text.into(),
+                            details: metadata_details(&preview.metadata),
                         },
                         PreviewContent::Unavailable(reason) => PreviewView::Unavailable {
-                            path: preview.path,
                             reason: unavailable_reason(reason),
                             details: metadata_details(&preview.metadata),
                         },
                     },
-                    PreviewOutcome::Missing => PreviewView::Deleted(path),
-                    PreviewOutcome::Failed(message) => PreviewView::Error { path, message },
+                    PreviewOutcome::Missing => PreviewView::Deleted,
+                    PreviewOutcome::Failed(message) => PreviewView::Error { message },
                 };
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn activate_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        let path = self.tabs.activate(index).map(Path::to_path_buf);
+        if let Some(path) = path {
+            self.preview_file(path, cx);
+        }
+    }
+
+    fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        let active_before = self.tabs.active_path().map(Path::to_path_buf);
+        let active_after = self.tabs.close(index).map(Path::to_path_buf);
+        if active_before == active_after {
+            cx.notify();
+            return;
+        }
+        self.preview_request += 1;
+        match active_after {
+            Some(path) => self.preview_file(path, cx),
+            None => {
+                self.preview = PreviewView::Empty;
+                cx.notify();
+            }
+        }
+    }
+
+    fn toggle_bottom_tool(&mut self, tool: BottomTool, cx: &mut Context<Self>) {
+        self.bottom_tool = (self.bottom_tool != Some(tool)).then_some(tool);
+        cx.notify();
+    }
+
+    fn toggle_menu(&mut self, cx: &mut Context<Self>) {
+        self.menu_open = !self.menu_open;
+        cx.notify();
+    }
+
+    fn handle_modifiers(&mut self, event: &ModifiersChangedEvent, cx: &mut Context<Self>) {
+        let alt_only = event.modifiers.alt && event.modifiers.number_of_modifiers() == 1;
+        if alt_only {
+            self.alt_pressed = true;
+        } else if self.alt_pressed && !event.modifiers.alt {
+            self.alt_pressed = false;
+            self.toggle_menu(cx);
+        } else if !event.modifiers.alt {
+            self.alt_pressed = false;
+        }
+    }
+
+    fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if event.keystroke.key == "escape" && self.menu_open {
+            self.menu_open = false;
+            cx.notify();
+        }
     }
 
     fn reload_preview_if_needed(
@@ -587,14 +666,7 @@ impl Workbench {
     }
 
     fn preview_path(&self) -> Option<&Path> {
-        match &self.preview {
-            PreviewView::Loading(path)
-            | PreviewView::Text { path, .. }
-            | PreviewView::Unavailable { path, .. }
-            | PreviewView::Error { path, .. }
-            | PreviewView::Deleted(path) => Some(path),
-            PreviewView::Empty => None,
-        }
+        self.tabs.active_path()
     }
 
     fn add_rule(&mut self, scope: RuleScope, action: RuleAction, cx: &mut Context<Self>) {
@@ -813,24 +885,94 @@ impl Workbench {
         let project_label = self
             .project
             .as_ref()
-            .map(|project| format!("{} / {}", project.name, display_path(&project.display_root)))
+            .map(|project| project.name.clone())
             .unwrap_or_else(|| "未打开项目".to_owned());
         div()
             .flex()
             .items_center()
-            .gap_3()
-            .h(px(44.))
-            .px_4()
+            .gap_1()
+            .h(px(40.))
+            .px_1()
             .bg(rgb(theme.background))
             .border_b_1()
             .border_color(rgb(theme.border))
             .text_color(rgb(theme.text))
-            .child(div().font_weight(FontWeight::BOLD).child("X IDEA"))
             .child(
-                action_button("open-project", "打开项目…", theme)
+                icon_button("main-menu", IconName::Menu, theme)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(cx))),
+            )
+            .child(
+                icon_button("open-project", IconName::FolderOpen, theme)
                     .on_click(cx.listener(|this, _, _, cx| this.open_project(cx))),
             )
-            .child(div().text_color(rgb(theme.muted)).child(project_label))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(28.))
+                    .px_2()
+                    .rounded_sm()
+                    .text_size(px(12.5))
+                    .child(project_label),
+            )
+            .child(
+                div()
+                    .w(px(1.))
+                    .h(px(18.))
+                    .mx_1()
+                    .bg(rgb(theme.border_strong)),
+            )
+            .child(disabled_icon_button(IconName::Play, theme))
+            .child(disabled_icon_button(IconName::Bug, theme))
+            .child(div().flex_1())
+            .child(disabled_icon_button(IconName::Search, theme))
+            .child(disabled_icon_button(IconName::Sparkles, theme))
+    }
+
+    fn render_classic_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme();
+        if !self.menu_open {
+            return div().into_any_element();
+        }
+        let disabled = [
+            "Edit", "View", "Navigate", "Code", "Run", "Tools", "Git", "Window", "Help",
+        ];
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .h(px(28.))
+            .px_2()
+            .flex_none()
+            .bg(rgb(theme.background))
+            .border_b_1()
+            .border_color(rgb(theme.border))
+            .child(
+                div()
+                    .id("menu-open-project")
+                    .h(px(24.))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .rounded_sm()
+                    .hover(move |item| item.bg(rgb(theme.hover)))
+                    .cursor_pointer()
+                    .child("File · Open Project…")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.menu_open = false;
+                        this.open_project(cx);
+                    })),
+            )
+            .children(disabled.into_iter().map(|label| {
+                div()
+                    .h(px(24.))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .text_color(rgb(theme.disabled))
+                    .child(label)
+            }))
+            .into_any_element()
     }
 
     fn render_project_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -883,7 +1025,8 @@ impl Workbench {
         div()
             .flex()
             .flex_col()
-            .w(px(if self.settings_open { 360. } else { 270. }))
+            .w(px(300.))
+            .flex_none()
             .h_full()
             .bg(rgb(theme.background))
             .border_r_1()
@@ -893,25 +1036,18 @@ impl Workbench {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .h(px(42.))
-                    .px_3()
+                    .h(px(36.))
+                    .px_2()
                     .border_b_1()
                     .border_color(rgb(theme.border))
-                    .child("项目")
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Project"))
                     .child(
-                        action_button(
-                            "tree-settings",
-                            if self.settings_open {
-                                "关闭设置"
-                            } else {
-                                "过滤设置"
-                            },
-                            theme,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.settings_open = !this.settings_open;
-                            cx.notify();
-                        })),
+                        icon_button("tree-settings", IconName::Settings, theme).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.settings_open = !this.settings_open;
+                                cx.notify();
+                            }),
+                        ),
                     ),
             )
             .child(
@@ -1126,8 +1262,10 @@ impl Workbench {
             ))
     }
 
-    fn render_editor(&self) -> impl IntoElement {
+    fn render_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
+        let active = self.tabs.active_index();
+        let tabs = self.tabs.tabs().to_vec();
         let content = match &self.preview {
             PreviewView::Empty => div()
                 .flex()
@@ -1143,59 +1281,32 @@ impl Workbench {
                         .child("选择文件后显示只读预览"),
                 )
                 .into_any_element(),
-            PreviewView::Loading(path) => preview_shell(
-                path,
-                "只读预览",
-                div().p_5().text_color(rgb(theme.muted)).child("正在读取…"),
-                theme,
-            ),
-            PreviewView::Text { path, text } => preview_shell(
-                path,
-                "只读预览",
-                div()
-                    .id("preview-scroll")
-                    .flex_1()
-                    .overflow_scroll()
-                    .p_5()
-                    .font_family("Consolas")
-                    .text_size(px(13.))
-                    .child(text.clone()),
-                theme,
-            ),
+            PreviewView::Loading => preview_message("正在读取只读预览…", theme.muted),
+            PreviewView::Text { text, .. } => div()
+                .id("preview-scroll")
+                .flex_1()
+                .overflow_scroll()
+                .p_4()
+                .font_family("Consolas")
+                .text_size(px(13.))
+                .child(text.clone())
+                .into_any_element(),
             PreviewView::Unavailable {
-                path,
-                reason,
-                details,
-            } => preview_shell(
-                path,
-                "无法预览",
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_5()
-                    .child(div().text_color(rgb(theme.muted)).child(reason.clone()))
-                    .child(div().text_color(rgb(theme.muted)).child(details.clone())),
-                theme,
-            ),
-            PreviewView::Error { path, message } => preview_shell(
-                path,
-                "读取失败",
-                div()
-                    .p_5()
-                    .text_color(rgb(theme.error))
-                    .child(message.clone()),
-                theme,
-            ),
-            PreviewView::Deleted(path) => preview_shell(
-                path,
-                "文件已删除",
-                div()
-                    .p_5()
-                    .text_color(rgb(theme.muted))
-                    .child("该文件已在 IDE 外删除。"),
-                theme,
-            ),
+                reason, details, ..
+            } => div()
+                .flex()
+                .flex_1()
+                .flex_col()
+                .gap_2()
+                .p_5()
+                .child(div().child("无法预览"))
+                .child(div().text_color(rgb(theme.muted)).child(reason.clone()))
+                .child(div().text_color(rgb(theme.muted)).child(details.clone()))
+                .into_any_element(),
+            PreviewView::Error { message, .. } => {
+                preview_message(format!("读取失败：{message}"), theme.error)
+            }
+            PreviewView::Deleted => preview_message("该文件已在 IDE 外删除。", theme.muted),
         };
 
         div()
@@ -1204,41 +1315,166 @@ impl Workbench {
             .flex_col()
             .overflow_hidden()
             .bg(rgb(theme.editor))
+            .child(
+                div()
+                    .id("preview-tabs-scroll")
+                    .flex()
+                    .h(px(36.))
+                    .flex_none()
+                    .overflow_scroll()
+                    .bg(rgb(theme.background))
+                    .border_b_1()
+                    .border_color(rgb(theme.border))
+                    .children(tabs.into_iter().enumerate().map(|(index, tab)| {
+                        let path = tab.path.clone();
+                        let icon = classify_file_icon(&path, NodeKind::File);
+                        div()
+                            .flex()
+                            .items_center()
+                            .h_full()
+                            .border_r_1()
+                            .border_color(rgb(theme.border))
+                            .when(active == Some(index), |tab| {
+                                tab.bg(rgb(theme.editor))
+                                    .border_t_2()
+                                    .border_color(rgb(theme.accent))
+                            })
+                            .child(
+                                div()
+                                    .id(format!("activate-tab-{index}"))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .h_full()
+                                    .pl_3()
+                                    .pr_2()
+                                    .cursor_pointer()
+                                    .child(file_icon_badge(icon, false, theme))
+                                    .child(tab.title)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.activate_tab(index, cx)
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id(format!("close-tab-{index}"))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(26.))
+                                    .h_full()
+                                    .text_color(rgb(theme.muted))
+                                    .hover(move |button| button.bg(rgb(theme.hover)))
+                                    .cursor_pointer()
+                                    .child(IconName::X)
+                                    .on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.close_tab(index, cx)
+                                        }),
+                                    ),
+                            )
+                    })),
+            )
             .child(content)
     }
 
-    fn render_tool_panel(&self) -> impl IntoElement {
+    fn render_bottom_tools(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
+        let tools = [
+            BottomTool::Problems,
+            BottomTool::Build,
+            BottomTool::Terminal,
+        ];
         div()
             .flex()
             .flex_col()
-            .gap_2()
-            .h(px(96.))
-            .p_3()
-            .bg(rgb(theme.background))
-            .border_t_1()
-            .border_color(rgb(theme.border))
-            .text_color(rgb(theme.text))
-            .child("构建 · 终端")
+            .when_some(self.bottom_tool, |area, tool| {
+                area.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .h(px(140.))
+                        .p_3()
+                        .bg(rgb(theme.background))
+                        .border_t_1()
+                        .border_color(rgb(theme.border))
+                        .child(tool.label())
+                        .child(
+                            div()
+                                .text_color(rgb(theme.muted))
+                                .child(format!("{} 工具窗口尚未实现。", tool.label())),
+                        ),
+                )
+            })
             .child(
                 div()
-                    .text_color(rgb(theme.muted))
-                    .child("工具窗口占位，尚无构建或终端功能"),
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .h(px(30.))
+                    .px_2()
+                    .bg(rgb(theme.background))
+                    .border_t_1()
+                    .border_color(rgb(theme.border))
+                    .children(tools.into_iter().map(|tool| {
+                        let selected = self.bottom_tool == Some(tool);
+                        div()
+                            .id(format!("bottom-tool-{}", tool.label()))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .h(px(28.))
+                            .px_2()
+                            .text_size(px(12.))
+                            .text_color(rgb(if selected { theme.text } else { theme.muted }))
+                            .when(selected, |button| {
+                                button.border_b_2().border_color(rgb(theme.accent))
+                            })
+                            .hover(move |button| button.bg(rgb(theme.hover)))
+                            .cursor_pointer()
+                            .child(match tool {
+                                BottomTool::Problems => IconName::TriangleAlert,
+                                BottomTool::Build => IconName::Hammer,
+                                BottomTool::Terminal => IconName::Terminal,
+                            })
+                            .child(tool.label())
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.toggle_bottom_tool(tool, cx)
+                                }),
+                            )
+                    })),
             )
     }
 
     fn render_status_bar(&self) -> impl IntoElement {
         let theme = self.theme();
+        let preview_status = match &self.preview {
+            PreviewView::Empty => String::new(),
+            PreviewView::Loading => "正在读取 · 只读".to_owned(),
+            PreviewView::Text { details, .. } => format!("只读 · {details}"),
+            PreviewView::Unavailable { details, .. } => format!("只读 · 不可预览 · {details}"),
+            PreviewView::Error { .. } => "只读 · 读取失败".to_owned(),
+            PreviewView::Deleted => "只读 · 文件已删除".to_owned(),
+        };
         div()
             .flex()
             .items_center()
-            .h(px(25.))
+            .gap_3()
+            .h(px(26.))
             .px_3()
             .bg(rgb(theme.background))
             .border_t_1()
             .border_color(rgb(theme.border))
             .text_color(rgb(theme.muted))
+            .text_size(px(11.5))
             .child(self.status.clone())
+            .child(div().flex_1())
+            .child(div().w(px(52.)).child(""))
+            .child(div().w(px(1.)).h(px(12.)).bg(rgb(theme.border_strong)))
+            .child(preview_status)
+            .child(div().w(px(52.)).child(""))
     }
 }
 
@@ -1251,18 +1487,114 @@ impl Render for Workbench {
             .size_full()
             .bg(rgb(theme.editor))
             .text_color(rgb(theme.text))
+            .on_modifiers_changed(
+                cx.listener(|this, event, _, cx| this.handle_modifiers(event, cx)),
+            )
+            .on_key_down(cx.listener(|this, event, _, cx| this.handle_key_down(event, cx)))
             .child(self.render_header(cx))
+            .child(self.render_classic_menu(cx))
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .overflow_hidden()
+                    .child(left_tool_stripe(theme))
                     .child(self.render_project_panel(cx))
-                    .child(self.render_editor()),
+                    .child(self.render_editor(cx))
+                    .child(right_tool_stripe(theme)),
             )
-            .child(self.render_tool_panel())
+            .child(self.render_bottom_tools(cx))
             .child(self.render_status_bar())
     }
+}
+
+fn icon_button(id: impl Into<ElementId>, icon: IconName, theme: WorkbenchTheme) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(30.))
+        .h(px(28.))
+        .rounded_sm()
+        .text_color(rgb(theme.muted))
+        .hover(move |button| button.bg(rgb(theme.hover)).text_color(rgb(theme.text)))
+        .cursor_pointer()
+        .child(icon)
+}
+
+fn disabled_icon_button(icon: IconName, theme: WorkbenchTheme) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(30.))
+        .h(px(28.))
+        .text_color(rgb(theme.disabled))
+        .child(icon)
+}
+
+fn stripe_icon(icon: IconName, active: bool, theme: WorkbenchTheme) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(32.))
+        .h(px(32.))
+        .rounded(px(6.))
+        .text_color(rgb(if active { theme.text } else { theme.disabled }))
+        .when(active, |button| {
+            button
+                .bg(rgb(theme.hover))
+                .border_l_2()
+                .border_color(rgb(theme.accent))
+        })
+        .child(icon)
+}
+
+fn left_tool_stripe(theme: WorkbenchTheme) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_1()
+        .w(px(44.))
+        .flex_none()
+        .pt_1()
+        .bg(rgb(theme.background))
+        .border_r_1()
+        .border_color(rgb(theme.border))
+        .child(stripe_icon(IconName::Folder, true, theme))
+        .child(stripe_icon(IconName::GitBranch, false, theme))
+        .child(stripe_icon(IconName::ListTree, false, theme))
+        .child(stripe_icon(IconName::Hammer, false, theme))
+}
+
+fn right_tool_stripe(theme: WorkbenchTheme) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_1()
+        .w(px(44.))
+        .flex_none()
+        .pt_1()
+        .bg(rgb(theme.background))
+        .border_l_1()
+        .border_color(rgb(theme.border))
+        .child(stripe_icon(IconName::Bell, false, theme))
+        .child(stripe_icon(IconName::Package, false, theme))
+}
+
+fn preview_message(message: impl Into<SharedString>, color: u32) -> AnyElement {
+    div()
+        .flex()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .text_color(rgb(color))
+        .child(message.into())
+        .into_any_element()
 }
 
 fn action_button(
@@ -1387,50 +1719,6 @@ fn rule_group(
                     ),
                 )
         }))
-        .into_any_element()
-}
-
-fn preview_shell(
-    path: &Path,
-    state: &str,
-    body: impl IntoElement,
-    theme: WorkbenchTheme,
-) -> AnyElement {
-    div()
-        .flex()
-        .flex_1()
-        .flex_col()
-        .overflow_hidden()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .h(px(42.))
-                .px_4()
-                .border_b_1()
-                .border_color(rgb(theme.border))
-                .child(
-                    path.file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.display().to_string()),
-                )
-                .child(
-                    div()
-                        .text_color(rgb(theme.muted))
-                        .child(format!("· {state}")),
-                ),
-        )
-        .child(body)
-        .child(
-            div()
-                .px_4()
-                .py_2()
-                .border_t_1()
-                .border_color(rgb(theme.border))
-                .text_color(rgb(theme.muted))
-                .child("此界面只能查看文件，编辑尚未实现。"),
-        )
         .into_any_element()
 }
 
