@@ -15,6 +15,8 @@ pub struct WorkspaceSettings {
     #[serde(default)]
     pub global_rules: Vec<FilterRule>,
     #[serde(default)]
+    pub ui: UiSettings,
+    #[serde(default)]
     projects: BTreeMap<String, ProjectSettings>,
 }
 
@@ -23,9 +25,47 @@ impl Default for WorkspaceSettings {
         Self {
             version: SETTINGS_VERSION,
             global_rules: Vec::new(),
+            ui: UiSettings::default(),
             projects: BTreeMap::new(),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct UiSettings {
+    #[serde(default)]
+    pub theme: ThemePreference,
+    #[serde(default = "default_project_width")]
+    pub project_width: u16,
+    #[serde(default = "default_bottom_height")]
+    pub bottom_height: u16,
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        Self {
+            theme: ThemePreference::System,
+            project_width: default_project_width(),
+            bottom_height: default_bottom_height(),
+        }
+    }
+}
+
+const fn default_project_width() -> u16 {
+    300
+}
+
+const fn default_bottom_height() -> u16 {
+    180
 }
 
 impl WorkspaceSettings {

@@ -1,3 +1,5 @@
+use crate::file_icons::{FileIconKind, classify_file_icon};
+use crate::theme::{ThemeKind, WorkbenchTheme, resolve_theme};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::collections::{BTreeSet, HashMap};
@@ -7,20 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use x_idea_workspace::{
     DirectoryEntry, FilterRule, NodeKind, NormalizedPath, Preview, PreviewContent, PreviewMetadata,
-    PreviewUnavailableReason, Project, RuleAction, SettingsStore, WatchBatch, WatchSuppression,
-    WorkspaceSettings, WorkspaceWatcher, load_preview,
+    PreviewUnavailableReason, Project, RuleAction, SettingsStore, ThemePreference, WatchBatch,
+    WatchSuppression, WorkspaceSettings, WorkspaceWatcher, load_preview,
 };
-
-const BACKGROUND: u32 = 0x1e2025;
-const PANEL: u32 = 0x25282e;
-const HEADER: u32 = 0x292c33;
-const BORDER: u32 = 0x383c45;
-const TEXT: u32 = 0xd5d9df;
-const MUTED: u32 = 0x9ba4af;
-const SELECTED: u32 = 0x304765;
-const ACCENT: u32 = 0x2864a9;
-const ERROR: u32 = 0xe06c75;
-const WARNING: u32 = 0xd9a343;
 
 pub struct Workbench {
     project: Option<ProjectView>,
@@ -39,6 +30,8 @@ pub struct Workbench {
     watch_suppression: Option<WatchSuppression>,
     watch_stop: Option<Arc<AtomicBool>>,
     watch_task: Option<Task<()>>,
+    theme_kind: ThemeKind,
+    _appearance_subscription: Subscription,
 }
 
 struct ProjectView {
@@ -99,7 +92,7 @@ enum RuleScope {
 }
 
 impl Workbench {
-    pub fn new(_: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (settings_store, settings, status) = match SettingsStore::for_x_idea() {
             Ok(store) => match store.load() {
                 Ok(load) => {
@@ -124,6 +117,18 @@ impl Workbench {
             ),
         };
 
+        let theme_kind = resolve_theme(settings.ui.theme, window.appearance());
+        let appearance_subscription =
+            cx.observe_window_appearance(window, |workbench, window, cx| {
+                if workbench.settings.ui.theme == ThemePreference::System {
+                    let next = resolve_theme(ThemePreference::System, window.appearance());
+                    if next != workbench.theme_kind {
+                        workbench.theme_kind = next;
+                        cx.notify();
+                    }
+                }
+            });
+
         Self {
             project: None,
             preview: PreviewView::Empty,
@@ -141,7 +146,33 @@ impl Workbench {
             watch_suppression: None,
             watch_stop: None,
             watch_task: None,
+            theme_kind,
+            _appearance_subscription: appearance_subscription,
         }
+    }
+
+    fn theme(&self) -> WorkbenchTheme {
+        WorkbenchTheme::for_kind(self.theme_kind)
+    }
+
+    fn set_theme_preference(
+        &mut self,
+        preference: ThemePreference,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.ui.theme = preference;
+        self.theme_kind = resolve_theme(preference, window.appearance());
+        self.settings_note = Some(format!(
+            "主题已切换为{}。",
+            match preference {
+                ThemePreference::System => "跟随系统",
+                ThemePreference::Light => "浅色",
+                ThemePreference::Dark => "深色",
+            }
+        ));
+        self.persist_settings(cx);
+        cx.notify();
     }
 
     fn open_project(&mut self, cx: &mut Context<Self>) {
@@ -778,6 +809,7 @@ impl Workbench {
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
         let project_label = self
             .project
             .as_ref()
@@ -789,19 +821,20 @@ impl Workbench {
             .gap_3()
             .h(px(44.))
             .px_4()
-            .bg(rgb(HEADER))
+            .bg(rgb(theme.background))
             .border_b_1()
-            .border_color(rgb(BORDER))
-            .text_color(rgb(TEXT))
+            .border_color(rgb(theme.border))
+            .text_color(rgb(theme.text))
             .child(div().font_weight(FontWeight::BOLD).child("X IDEA"))
             .child(
-                action_button("open-project", "打开项目…")
+                action_button("open-project", "打开项目…", theme)
                     .on_click(cx.listener(|this, _, _, cx| this.open_project(cx))),
             )
-            .child(div().text_color(rgb(MUTED)).child(project_label))
+            .child(div().text_color(rgb(theme.muted)).child(project_label))
     }
 
     fn render_project_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
         let rows = self.tree_rows();
         let root_error = self
             .project
@@ -810,7 +843,7 @@ impl Workbench {
         let tree = if self.project.is_none() {
             div()
                 .p_4()
-                .text_color(rgb(MUTED))
+                .text_color(rgb(theme.muted))
                 .child("点击“打开项目…”选择本地目录")
                 .into_any_element()
         } else {
@@ -825,18 +858,22 @@ impl Workbench {
                             .gap_2()
                             .p_3()
                             .border_b_1()
-                            .border_color(rgb(BORDER))
-                            .child(div().text_color(rgb(ERROR)).child(error))
-                            .child(action_button("retry-root", "重新读取项目目录").on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    let Some(root) =
-                                        this.project.as_ref().map(|project| project.root.clone())
-                                    else {
-                                        return;
-                                    };
-                                    this.reload_directories(vec![root], cx);
-                                }),
-                            )),
+                            .border_color(rgb(theme.border))
+                            .child(div().text_color(rgb(theme.error)).child(error))
+                            .child(
+                                action_button("retry-root", "重新读取项目目录", theme).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        let Some(root) = this
+                                            .project
+                                            .as_ref()
+                                            .map(|project| project.root.clone())
+                                        else {
+                                            return;
+                                        };
+                                        this.reload_directories(vec![root], cx);
+                                    }),
+                                ),
+                            ),
                     )
                 })
                 .children(rows.into_iter().map(|row| self.render_tree_row(row, cx)))
@@ -848,9 +885,9 @@ impl Workbench {
             .flex_col()
             .w(px(if self.settings_open { 360. } else { 270. }))
             .h_full()
-            .bg(rgb(PANEL))
+            .bg(rgb(theme.background))
             .border_r_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(theme.border))
             .child(
                 div()
                     .flex()
@@ -859,7 +896,7 @@ impl Workbench {
                     .h(px(42.))
                     .px_3()
                     .border_b_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(theme.border))
                     .child("项目")
                     .child(
                         action_button(
@@ -869,6 +906,7 @@ impl Workbench {
                             } else {
                                 "过滤设置"
                             },
+                            theme,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.settings_open = !this.settings_open;
@@ -890,7 +928,9 @@ impl Workbench {
     }
 
     fn render_tree_row(&self, row: TreeRow, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme();
         let path = row.path.clone();
+        let icon = classify_file_icon(&row.path, row.kind);
         let marker = match row.kind {
             NodeKind::Directory if row.loading => "…",
             NodeKind::Directory if row.expanded => "▾",
@@ -908,8 +948,18 @@ impl Workbench {
             .pl(px(10. + row.depth as f32 * 16.))
             .pr_2()
             .cursor_pointer()
-            .when(row.selected, |line| line.bg(rgb(SELECTED)))
-            .child(marker)
+            .when(row.selected, |line| {
+                line.bg(rgb(theme.selected))
+                    .border_1()
+                    .border_color(rgb(theme.selected_border))
+            })
+            .child(
+                div()
+                    .w(px(12.))
+                    .text_color(rgb(theme.muted_2))
+                    .child(marker),
+            )
+            .child(file_icon_badge(icon, row.expanded, theme))
             .child(div().flex_1().overflow_hidden().child(row.name));
         line = match row.kind {
             NodeKind::Directory => line.on_click(
@@ -929,7 +979,7 @@ impl Workbench {
                     div()
                         .pl(px(28. + row.depth as f32 * 16.))
                         .pb_1()
-                        .text_color(rgb(ERROR))
+                        .text_color(rgb(theme.error))
                         .child(error),
                 )
             })
@@ -937,6 +987,8 @@ impl Workbench {
     }
 
     fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
+        let preference = self.settings.ui.theme;
         let global_rules = self.settings.global_rules.clone();
         let project_rules = self
             .project
@@ -952,55 +1004,130 @@ impl Workbench {
             .p_3()
             .child(
                 div()
-                    .text_color(rgb(MUTED))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_color(rgb(theme.muted)).child("外观 · 主题"))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                theme_choice(
+                                    "theme-system",
+                                    "跟随系统",
+                                    preference == ThemePreference::System,
+                                    theme,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.set_theme_preference(
+                                            ThemePreference::System,
+                                            window,
+                                            cx,
+                                        )
+                                    },
+                                )),
+                            )
+                            .child(
+                                theme_choice(
+                                    "theme-light",
+                                    "浅色",
+                                    preference == ThemePreference::Light,
+                                    theme,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.set_theme_preference(
+                                            ThemePreference::Light,
+                                            window,
+                                            cx,
+                                        )
+                                    },
+                                )),
+                            )
+                            .child(
+                                theme_choice(
+                                    "theme-dark",
+                                    "深色",
+                                    preference == ThemePreference::Dark,
+                                    theme,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.set_theme_preference(ThemePreference::Dark, window, cx)
+                                    },
+                                )),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_color(rgb(theme.muted))
                     .child("项目规则覆盖全局规则；设置仅保存在本机，不写入仓库。"),
             )
             .when_some(self.settings_note.clone(), |panel, note| {
-                panel.child(div().text_color(rgb(WARNING)).child(note))
+                panel.child(div().text_color(rgb(theme.warning)).child(note))
             })
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(div().text_color(rgb(MUTED)).child("添加规则"))
+                    .child(div().text_color(rgb(theme.muted)).child("添加规则"))
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .gap_2()
-                            .child(action_button("add-global-hide", "全局隐藏").on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.add_rule(RuleScope::Global, RuleAction::Hide, cx)
-                                }),
-                            ))
-                            .child(action_button("add-global-show", "全局显示").on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.add_rule(RuleScope::Global, RuleAction::Show, cx)
-                                }),
-                            ))
-                            .child(action_button("add-project-hide", "项目隐藏").on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.add_rule(RuleScope::Project, RuleAction::Hide, cx)
-                                }),
-                            ))
-                            .child(action_button("add-project-show", "项目显示").on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.add_rule(RuleScope::Project, RuleAction::Show, cx)
-                                }),
-                            )),
+                            .child(
+                                action_button("add-global-hide", "全局隐藏", theme).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.add_rule(RuleScope::Global, RuleAction::Hide, cx)
+                                    }),
+                                ),
+                            )
+                            .child(
+                                action_button("add-global-show", "全局显示", theme).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.add_rule(RuleScope::Global, RuleAction::Show, cx)
+                                    }),
+                                ),
+                            )
+                            .child(
+                                action_button("add-project-hide", "项目隐藏", theme).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.add_rule(RuleScope::Project, RuleAction::Hide, cx)
+                                    }),
+                                ),
+                            )
+                            .child(
+                                action_button("add-project-show", "项目显示", theme).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.add_rule(RuleScope::Project, RuleAction::Show, cx)
+                                    }),
+                                ),
+                            ),
                     ),
             )
-            .child(rule_group("全局规则", RuleScope::Global, global_rules, cx))
+            .child(rule_group(
+                "全局规则",
+                RuleScope::Global,
+                global_rules,
+                theme,
+                cx,
+            ))
             .child(rule_group(
                 "当前项目规则",
                 RuleScope::Project,
                 project_rules,
+                theme,
                 cx,
             ))
     }
 
     fn render_editor(&self) -> impl IntoElement {
+        let theme = self.theme();
         let content = match &self.preview {
             PreviewView::Empty => div()
                 .flex()
@@ -1010,12 +1137,17 @@ impl Workbench {
                 .justify_center()
                 .gap_2()
                 .child(div().child("欢迎使用 X IDEA"))
-                .child(div().text_color(rgb(MUTED)).child("选择文件后显示只读预览"))
+                .child(
+                    div()
+                        .text_color(rgb(theme.muted))
+                        .child("选择文件后显示只读预览"),
+                )
                 .into_any_element(),
             PreviewView::Loading(path) => preview_shell(
                 path,
                 "只读预览",
-                div().p_5().text_color(rgb(MUTED)).child("正在读取…"),
+                div().p_5().text_color(rgb(theme.muted)).child("正在读取…"),
+                theme,
             ),
             PreviewView::Text { path, text } => preview_shell(
                 path,
@@ -1028,6 +1160,7 @@ impl Workbench {
                     .font_family("Consolas")
                     .text_size(px(13.))
                     .child(text.clone()),
+                theme,
             ),
             PreviewView::Unavailable {
                 path,
@@ -1041,21 +1174,27 @@ impl Workbench {
                     .flex_col()
                     .gap_2()
                     .p_5()
-                    .child(div().text_color(rgb(MUTED)).child(reason.clone()))
-                    .child(div().text_color(rgb(MUTED)).child(details.clone())),
+                    .child(div().text_color(rgb(theme.muted)).child(reason.clone()))
+                    .child(div().text_color(rgb(theme.muted)).child(details.clone())),
+                theme,
             ),
             PreviewView::Error { path, message } => preview_shell(
                 path,
                 "读取失败",
-                div().p_5().text_color(rgb(ERROR)).child(message.clone()),
+                div()
+                    .p_5()
+                    .text_color(rgb(theme.error))
+                    .child(message.clone()),
+                theme,
             ),
             PreviewView::Deleted(path) => preview_shell(
                 path,
                 "文件已删除",
                 div()
                     .p_5()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(theme.muted))
                     .child("该文件已在 IDE 外删除。"),
+                theme,
             ),
         };
 
@@ -1064,49 +1203,54 @@ impl Workbench {
             .flex_1()
             .flex_col()
             .overflow_hidden()
-            .bg(rgb(BACKGROUND))
+            .bg(rgb(theme.editor))
             .child(content)
     }
 
     fn render_tool_panel(&self) -> impl IntoElement {
+        let theme = self.theme();
         div()
             .flex()
             .flex_col()
             .gap_2()
             .h(px(96.))
             .p_3()
-            .bg(rgb(PANEL))
+            .bg(rgb(theme.background))
             .border_t_1()
-            .border_color(rgb(BORDER))
-            .text_color(rgb(TEXT))
+            .border_color(rgb(theme.border))
+            .text_color(rgb(theme.text))
             .child("构建 · 终端")
             .child(
                 div()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(theme.muted))
                     .child("工具窗口占位，尚无构建或终端功能"),
             )
     }
 
     fn render_status_bar(&self) -> impl IntoElement {
+        let theme = self.theme();
         div()
             .flex()
             .items_center()
             .h(px(25.))
             .px_3()
-            .bg(rgb(ACCENT))
-            .text_color(rgb(0xffffff))
+            .bg(rgb(theme.background))
+            .border_t_1()
+            .border_color(rgb(theme.border))
+            .text_color(rgb(theme.muted))
             .child(self.status.clone())
     }
 }
 
 impl Render for Workbench {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
         div()
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(BACKGROUND))
-            .text_color(rgb(TEXT))
+            .bg(rgb(theme.editor))
+            .text_color(rgb(theme.text))
             .child(self.render_header(cx))
             .child(
                 div()
@@ -1121,23 +1265,101 @@ impl Render for Workbench {
     }
 }
 
-fn action_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+fn action_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    theme: WorkbenchTheme,
+) -> Stateful<Div> {
     div()
         .id(id)
         .px_2()
         .py_1()
         .rounded_sm()
-        .bg(rgb(0x343841))
-        .hover(|button| button.bg(rgb(0x424854)))
+        .bg(rgb(theme.raised))
+        .hover(move |button| button.bg(rgb(theme.hover)))
         .active(|button| button.opacity(0.8))
         .cursor_pointer()
         .child(label.into())
+}
+
+fn theme_choice(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    selected: bool,
+    theme: WorkbenchTheme,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px_2()
+        .py_1()
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(if selected {
+            theme.accent
+        } else {
+            theme.border_strong
+        }))
+        .when(selected, |choice| choice.bg(rgb(theme.accent_soft)))
+        .hover(move |choice| choice.bg(rgb(theme.hover)))
+        .cursor_pointer()
+        .child(label)
+}
+
+fn file_icon_badge(icon: FileIconKind, expanded: bool, theme: WorkbenchTheme) -> AnyElement {
+    if icon == FileIconKind::Directory {
+        return div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(16.))
+            .h(px(16.))
+            .text_size(px(14.))
+            .text_color(rgb(if expanded {
+                theme.folder_open
+            } else {
+                theme.folder
+            }))
+            .child(if expanded {
+                gpui_kit::assets::IconName::FolderOpen
+            } else {
+                gpui_kit::assets::IconName::Folder
+            })
+            .into_any_element();
+    }
+    let color = match icon {
+        FileIconKind::Java => theme.java,
+        FileIconKind::Rust => theme.rust,
+        FileIconKind::Maven | FileIconKind::Gradle => theme.maven,
+        FileIconKind::Xml => theme.xml,
+        FileIconKind::Json => theme.json,
+        FileIconKind::Yaml => theme.yaml,
+        FileIconKind::Markdown => theme.markdown,
+        FileIconKind::Html => theme.html,
+        FileIconKind::Css => theme.css,
+        FileIconKind::Text | FileIconKind::Generic | FileIconKind::Symlink => theme.plain,
+        FileIconKind::Directory => theme.folder,
+    };
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(16.))
+        .h(px(16.))
+        .rounded(px(3.))
+        .border_1()
+        .border_color(rgb(color))
+        .text_color(rgb(color))
+        .text_size(px(8.))
+        .font_weight(FontWeight::BOLD)
+        .child(icon.label())
+        .into_any_element()
 }
 
 fn rule_group(
     title: &'static str,
     scope: RuleScope,
     rules: Vec<FilterRule>,
+    theme: WorkbenchTheme,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
     let empty = rules.is_empty();
@@ -1147,7 +1369,7 @@ fn rule_group(
         .gap_2()
         .child(title)
         .when(empty, |group| {
-            group.child(div().text_color(rgb(MUTED)).child("暂无规则"))
+            group.child(div().text_color(rgb(theme.muted)).child("暂无规则"))
         })
         .children(rules.into_iter().enumerate().map(|(index, rule)| {
             let action = match rule.action {
@@ -1160,7 +1382,7 @@ fn rule_group(
                 .gap_2()
                 .child(div().flex_1().child(format!("{action}  {}", rule.path)))
                 .child(
-                    action_button(format!("remove-rule-{title}-{index}"), "移除").on_click(
+                    action_button(format!("remove-rule-{title}-{index}"), "移除", theme).on_click(
                         cx.listener(move |this, _, _, cx| this.remove_rule(scope, index, cx)),
                     ),
                 )
@@ -1168,7 +1390,12 @@ fn rule_group(
         .into_any_element()
 }
 
-fn preview_shell(path: &Path, state: &str, body: impl IntoElement) -> AnyElement {
+fn preview_shell(
+    path: &Path,
+    state: &str,
+    body: impl IntoElement,
+    theme: WorkbenchTheme,
+) -> AnyElement {
     div()
         .flex()
         .flex_1()
@@ -1182,13 +1409,17 @@ fn preview_shell(path: &Path, state: &str, body: impl IntoElement) -> AnyElement
                 .h(px(42.))
                 .px_4()
                 .border_b_1()
-                .border_color(rgb(BORDER))
+                .border_color(rgb(theme.border))
                 .child(
                     path.file_name()
                         .map(|name| name.to_string_lossy().into_owned())
                         .unwrap_or_else(|| path.display().to_string()),
                 )
-                .child(div().text_color(rgb(MUTED)).child(format!("· {state}"))),
+                .child(
+                    div()
+                        .text_color(rgb(theme.muted))
+                        .child(format!("· {state}")),
+                ),
         )
         .child(body)
         .child(
@@ -1196,8 +1427,8 @@ fn preview_shell(path: &Path, state: &str, body: impl IntoElement) -> AnyElement
                 .px_4()
                 .py_2()
                 .border_t_1()
-                .border_color(rgb(BORDER))
-                .text_color(rgb(MUTED))
+                .border_color(rgb(theme.border))
+                .text_color(rgb(theme.muted))
                 .child("此界面只能查看文件，编辑尚未实现。"),
         )
         .into_any_element()

@@ -3,7 +3,7 @@ use tempfile::tempdir;
 use x_idea_workspace::{
     FilterRule, MAX_PREVIEW_BYTES, NodeKind, NormalizedPath, PreviewContent,
     PreviewUnavailableReason, Project, ProjectError, RecoveryReason, RelativeDirectoryPath,
-    RuleAction, SettingsStore, WorkspaceSettings, load_preview,
+    RuleAction, SettingsStore, ThemePreference, WorkspaceSettings, load_preview,
 };
 
 #[test]
@@ -219,6 +219,34 @@ fn names(entries: Vec<x_idea_workspace::DirectoryEntry>) -> Vec<String> {
         .into_iter()
         .map(|entry| entry.name.to_string_lossy().into_owned())
         .collect()
+}
+
+#[test]
+fn old_settings_default_ui_and_new_ui_values_round_trip() {
+    let temp = tempdir().unwrap();
+    let settings_path = temp.path().join("workspace-settings.json");
+    let store = SettingsStore::new(&settings_path);
+
+    fs::write(
+        &settings_path,
+        br#"{
+  "version": 1,
+  "global_rules": [],
+  "projects": {}
+}"#,
+    )
+    .unwrap();
+    let old = store.load().unwrap().settings;
+    assert_eq!(old.ui.theme, ThemePreference::System);
+    assert_eq!(old.ui.project_width, 300);
+    assert_eq!(old.ui.bottom_height, 180);
+
+    let mut updated = old;
+    updated.ui.theme = ThemePreference::Dark;
+    updated.ui.project_width = 412;
+    updated.ui.bottom_height = 236;
+    store.save(&updated).unwrap();
+    assert_eq!(store.load().unwrap().settings, updated);
 }
 
 #[test]
