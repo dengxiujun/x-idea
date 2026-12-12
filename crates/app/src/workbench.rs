@@ -1,7 +1,8 @@
 use crate::file_icons::{FileIconKind, classify_file_icon};
 use crate::layout::{
     BOTTOM_HEIGHT_MAX, BOTTOM_HEIGHT_MIN, PROJECT_WIDTH_MAX, PROJECT_WIDTH_MIN,
-    clamp_bottom_height, clamp_project_width,
+    SETTINGS_DIALOG_DEFAULT_HEIGHT, SETTINGS_DIALOG_DEFAULT_WIDTH, clamp_bottom_height,
+    clamp_project_width, clamp_settings_dialog_size, resize_centered_settings_dialog,
 };
 use crate::preview_tabs::PreviewTabs;
 use crate::settings_flow::{
@@ -15,8 +16,10 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -69,6 +72,8 @@ pub struct Workbench {
     rule_input: Entity<InputState>,
     _rule_input_subscription: Subscription,
     rule_editor: Option<RuleEditor>,
+    settings_dialog_width: f32,
+    settings_dialog_height: f32,
     gear_menu_open: bool,
     system_dark: bool,
     status: String,
@@ -188,6 +193,29 @@ struct RuleDrag {
     text: u32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SettingsResizeEdge {
+    Right,
+    Bottom,
+    BottomRight,
+}
+
+#[derive(Clone)]
+struct SettingsResizeDrag {
+    edge: SettingsResizeEdge,
+    start: Rc<Cell<Option<Point<Pixels>>>>,
+    width: f32,
+    height: f32,
+}
+
+struct SettingsResizePreview;
+
+impl Render for SettingsResizePreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
 impl Render for RuleDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
@@ -270,6 +298,8 @@ impl Workbench {
             rule_input,
             _rule_input_subscription: rule_input_subscription,
             rule_editor: None,
+            settings_dialog_width: SETTINGS_DIALOG_DEFAULT_WIDTH,
+            settings_dialog_height: SETTINGS_DIALOG_DEFAULT_HEIGHT,
             gear_menu_open: false,
             system_dark,
             status,
@@ -1524,6 +1554,44 @@ impl Workbench {
         self.settings_search.read(cx).value().to_string()
     }
 
+    fn resize_settings_dialog(
+        &mut self,
+        event: &DragMoveEvent<SettingsResizeDrag>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let drag = event.drag(cx);
+        let Some(start) = drag.start.get() else {
+            return;
+        };
+        let delta_x = f32::from(event.event.position.x - start.x);
+        let delta_y = f32::from(event.event.position.y - start.y);
+        let resize_width = matches!(
+            drag.edge,
+            SettingsResizeEdge::Right | SettingsResizeEdge::BottomRight
+        );
+        let resize_height = matches!(
+            drag.edge,
+            SettingsResizeEdge::Bottom | SettingsResizeEdge::BottomRight
+        );
+        let bounds = window.bounds().size;
+        let (width, height) = resize_centered_settings_dialog(
+            drag.width,
+            drag.height,
+            delta_x,
+            delta_y,
+            resize_width,
+            resize_height,
+            f32::from(bounds.width),
+            f32::from(bounds.height),
+        );
+        if self.settings_dialog_width != width || self.settings_dialog_height != height {
+            self.settings_dialog_width = width;
+            self.settings_dialog_height = height;
+            cx.notify();
+        }
+    }
+
     fn render_settings_nav(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme();
         let query = self.settings_query(cx);
@@ -1965,7 +2033,7 @@ impl Workbench {
             .into_any_element()
     }
 
-    fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_settings(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme();
         let (group, page_title) = self.settings_page.breadcrumb();
         let project_name = self
@@ -1979,6 +2047,13 @@ impl Workbench {
         };
         let dirty = self.settings_dirty();
         let saving = self.settings_saving;
+        let bounds = window.bounds().size;
+        let (dialog_width, dialog_height) = clamp_settings_dialog_size(
+            self.settings_dialog_width,
+            self.settings_dialog_height,
+            f32::from(bounds.width),
+            f32::from(bounds.height),
+        );
 
         div()
             .absolute()
@@ -1986,24 +2061,31 @@ impl Workbench {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgb(0x00000066))
+            .bg(black().opacity(0.42))
             // The dialog is modal: the workbench behind it must not receive mouse input.
             .occlude()
             .child(
                 div()
-                    .w(px(830.))
-                    .h(px(620.))
+                    .relative()
+                    .w(px(dialog_width))
+                    .h(px(dialog_height))
                     .flex()
                     .flex_col()
                     .rounded_lg()
                     .border_1()
                     .border_color(rgb(theme.border_strong))
                     .bg(rgb(theme.background))
+                    .on_drag_move(cx.listener(
+                        |this, event: &DragMoveEvent<SettingsResizeDrag>, window, cx| {
+                            this.resize_settings_dialog(event, window, cx)
+                        },
+                    ))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .h(px(42.))
+                            .flex_none()
                             .px_4()
                             .border_b_1()
                             .border_color(rgb(theme.border))
@@ -2082,6 +2164,7 @@ impl Workbench {
                             .justify_end()
                             .gap_2()
                             .h(px(48.))
+                            .flex_none()
                             .px_3()
                             .border_t_1()
                             .border_color(rgb(theme.border))
@@ -2124,7 +2207,22 @@ impl Workbench {
                             } else {
                                 disabled_action_button("应用", theme).into_any_element()
                             }),
-                    ),
+                    )
+                    .child(settings_resize_handle(
+                        SettingsResizeEdge::Right,
+                        dialog_width,
+                        dialog_height,
+                    ))
+                    .child(settings_resize_handle(
+                        SettingsResizeEdge::Bottom,
+                        dialog_width,
+                        dialog_height,
+                    ))
+                    .child(settings_resize_handle(
+                        SettingsResizeEdge::BottomRight,
+                        dialog_width,
+                        dialog_height,
+                    )),
             )
             .into_any_element()
     }
@@ -2370,7 +2468,7 @@ impl Workbench {
 }
 
 impl Render for Workbench {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
         let project_width = clamp_project_width(self.settings.ui.project_width);
         let bottom_height = clamp_bottom_height(self.settings.ui.bottom_height);
@@ -2465,7 +2563,7 @@ impl Render for Workbench {
                 root.child(self.render_gear_menu(cx))
             })
             .when(self.settings_open, |root| {
-                root.child(self.render_settings(cx))
+                root.child(self.render_settings(window, cx))
             })
     }
 }
@@ -2640,6 +2738,48 @@ fn sync_scrollbar_theme(cx: &mut Context<Workbench>, kind: ThemeKind) {
                     .thumb_active(|thumb| thumb.bg(rgb(palette.accent))),
             );
     });
+}
+
+fn settings_resize_handle(edge: SettingsResizeEdge, width: f32, height: f32) -> Stateful<Div> {
+    let start = Rc::new(Cell::new(None));
+    let drag = SettingsResizeDrag {
+        edge,
+        start: start.clone(),
+        width,
+        height,
+    };
+    div()
+        .id(format!("settings-resize-{edge:?}"))
+        .absolute()
+        .occlude()
+        .when(edge == SettingsResizeEdge::Right, |handle| {
+            handle
+                .top(px(8.))
+                .right_0()
+                .bottom(px(12.))
+                .w(px(7.))
+                .cursor_ew_resize()
+        })
+        .when(edge == SettingsResizeEdge::Bottom, |handle| {
+            handle
+                .left(px(8.))
+                .right(px(12.))
+                .bottom_0()
+                .h(px(7.))
+                .cursor_ns_resize()
+        })
+        .when(edge == SettingsResizeEdge::BottomRight, |handle| {
+            handle
+                .right_0()
+                .bottom_0()
+                .w(px(14.))
+                .h(px(14.))
+                .cursor_nwse_resize()
+        })
+        .on_drag(drag, move |drag, _, window, cx| {
+            drag.start.set(Some(window.mouse_position()));
+            cx.new(|_| SettingsResizePreview)
+        })
 }
 
 fn action_button(
