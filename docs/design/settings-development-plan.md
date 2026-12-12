@@ -1,6 +1,6 @@
 # 设置功能正式开发计划
 
-> 状态：待执行
+> 状态：执行中（阶段 A 已完成）
 >
 > 本计划取代此前按“原型模块”划分的后续计划。开发必须逐项对照已批准设计稿和项目 spec，不以现有半成品界面作为产品基准。
 
@@ -35,13 +35,13 @@
 
 ### 阶段 A：审计半成品与规范差距
 
-- [ ] 以 `a1f2955` 为基线检查设置相关 diff。
-- [ ] 对照 workspace SPEC，标记 TOML、项目配置、glob 和保存行为的偏差。
-- [ ] 对照深浅设计稿，标记入口、导航、页面、控件和状态缺失。
-- [ ] 形成“保留 / 返工 / 删除”清单，避免在错误原型上继续堆叠。
-- [ ] 先消解 durable spec 冲突：workspace 当前“不创建或修改项目文件”的边界与 `.x-idea/settings.toml` 写入、Git 服务独占元数据写入之间必须明确职责。
-- [ ] 明确职责结果：workspace 管理 `.x-idea/settings.toml` 与规则；Git 服务维护 `.git/info/exclude`；应用设置事务在后台协调两者。
-- [ ] 运行当前 `cargo check --workspace` 与 `cargo test --workspace`，记录真实失败作为基线。
+- [x] 以 `a1f2955` 为基线检查设置相关 diff。
+- [x] 对照 workspace SPEC，标记 TOML、项目配置、glob 和保存行为的偏差。
+- [x] 对照深浅设计稿，标记入口、导航、页面、控件和状态缺失。
+- [x] 形成“保留 / 返工 / 删除”清单：[设置功能半成品审计](settings-prototype-audit.md)。
+- [x] 消解 durable spec 冲突：workspace 允许写 X IDEA 自有项目 TOML，但不写 Git 元数据。
+- [x] 明确职责结果：workspace 管理 `.x-idea/settings.toml` 与规则；Git 服务维护 `.git/info/exclude`；应用设置事务在后台协调两者。
+- [x] 运行当前 `cargo check --workspace` 与 `cargo test --workspace`，记录真实失败作为基线。
 
 **完成标准：**有一份可追踪的差距清单；架构与 workspace spec 的写入边界已先行一致；后续每项改动都能对应到 SPEC 或设计稿条目。
 
@@ -182,7 +182,7 @@
 
 | 阶段 | 状态 | 结果 |
 |---|---|---|
-| A. 审计差距 | 待执行 | — |
+| A. 审计差距 | 已完成 | 见 [settings-prototype-audit.md](settings-prototype-audit.md)；check 通过并有 1 个未使用依赖警告，测试 20 通过/1 失败 |
 | B. 配置持久化 | 待执行 | — |
 | C. glob 引擎 | 待执行 | — |
 | D. 草稿与事务 | 待执行 | — |
