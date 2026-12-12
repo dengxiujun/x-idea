@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use x_idea_workspace::{
     DirectoryEntry, FilterRule, NodeKind, NormalizedPath, Preview, PreviewContent, PreviewMetadata,
-    PreviewUnavailableReason, Project, RuleAction, SettingsStore, ThemePreference, WatchBatch,
+    PreviewUnavailableReason, Project, ProjectSettings, ProjectSettingsStore, RuleAction, SettingsStore, ThemePreference, WatchBatch,
     WatchSuppression, WorkspaceSettings, WorkspaceWatcher, load_preview,
 };
 
@@ -29,7 +29,11 @@ pub struct Workbench {
     menu_open: bool,
     alt_pressed: bool,
     settings_store: Option<SettingsStore>,
+    project_settings_store: Option<ProjectSettingsStore>,
     settings: WorkspaceSettings,
+    project_settings: ProjectSettings,
+    settings_original: Option<WorkspaceSettings>,
+    project_settings_original: Option<ProjectSettings>,
     settings_open: bool,
     settings_note: Option<String>,
     settings_saving: bool,
@@ -166,7 +170,11 @@ impl Workbench {
             menu_open: false,
             alt_pressed: false,
             settings_store,
+            project_settings_store: None,
             settings,
+            project_settings: ProjectSettings::default(),
+            settings_original: None,
+            project_settings_original: None,
             settings_open: false,
             settings_note: None,
             settings_saving: false,
@@ -205,7 +213,6 @@ impl Workbench {
                 ThemePreference::Dark => "深色",
             }
         ));
-        self.persist_settings(cx);
         cx.notify();
     }
 
@@ -244,6 +251,8 @@ impl Workbench {
         let generation = self.generation;
         self.status = format!("正在打开 {}…", path.display());
         self.settings_open = false;
+        self.settings_original = None;
+        self.project_settings_original = None;
         self.menu_open = false;
         self.tabs.clear();
         self.preview = PreviewView::Empty;
@@ -256,17 +265,18 @@ impl Workbench {
         self.watch_sender = None;
         self.watch_suppression = None;
         self.watch_task = None;
-        let settings = self.settings.clone();
+        let global_rules = self.settings.global_rules.clone();
         let picked = path.clone();
         let task = cx.background_executor().spawn(async move {
             let normalized = NormalizedPath::canonicalize_directory(&picked)
                 .map_err(|error| error.to_string())?;
-            let project_rules = settings
-                .project(&normalized)
-                .map(|project| project.rules.clone())
-                .unwrap_or_default();
+            let project_settings_store = ProjectSettingsStore::for_project(normalized.as_path());
+            let project_settings = project_settings_store
+                .load()
+                .map_err(|error| error.to_string())?
+                .settings;
             let project = Arc::new(
-                Project::with_rules(&picked, settings.global_rules.clone(), project_rules)
+                Project::with_rules(&picked, global_rules, project_settings.rules.clone())
                     .map_err(|error| error.to_string())?,
             );
             let root = project.root().as_path().to_path_buf();
@@ -287,7 +297,7 @@ impl Workbench {
                     .read_root_children()
                     .map_err(|error| error.to_string())?;
             }
-            Ok::<_, String>((project, root, branch, children, watcher))
+            Ok::<_, String>((project, root, branch, children, watcher, project_settings_store, project_settings))
         });
 
         cx.spawn(async move |this, cx| {
@@ -297,7 +307,7 @@ impl Workbench {
                     return;
                 }
                 match result {
-                    Ok((project, root, branch, root_children, watcher)) => {
+                    Ok((project, root, branch, root_children, watcher, project_settings_store, project_settings)) => {
                         let name = path
                             .file_name()
                             .map(|name| name.to_string_lossy().into_owned())
@@ -306,6 +316,8 @@ impl Workbench {
                         children.insert(root.clone(), root_children);
                         let mut expanded = BTreeSet::new();
                         expanded.insert(root.clone());
+                        workbench.project_settings_store = Some(project_settings_store);
+                        workbench.project_settings = project_settings;
                         workbench.project = Some(ProjectView {
                             project,
                             root,
@@ -630,6 +642,37 @@ impl Workbench {
         cx.notify();
     }
 
+    fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_original = Some(self.settings.clone());
+        self.project_settings_original = Some(self.project_settings.clone());
+        self.settings_open = true;
+        self.menu_open = false;
+        cx.notify();
+    }
+
+    fn cancel_settings(&mut self, cx: &mut Context<Self>) {
+        if let Some(original) = self.settings_original.take() {
+            self.settings = original;
+        }
+        if let Some(original) = self.project_settings_original.take() {
+            self.project_settings = original;
+        }
+        self.settings_open = false;
+        self.rebuild_project(cx);
+        cx.notify();
+    }
+
+    fn apply_settings(&mut self, close: bool, cx: &mut Context<Self>) {
+        self.persist_settings(cx);
+        self.persist_rule_scope(RuleScope::Project, cx);
+        self.settings_original = None;
+        self.project_settings_original = None;
+        if close {
+            self.settings_open = false;
+        }
+        cx.notify();
+    }
+
     fn toggle_menu(&mut self, cx: &mut Context<Self>) {
         self.menu_open = !self.menu_open;
         cx.notify();
@@ -648,9 +691,20 @@ impl Workbench {
     }
 
     fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        if event.keystroke.key == "escape" && self.menu_open {
-            self.menu_open = false;
-            cx.notify();
+        if event.keystroke.key.eq_ignore_ascii_case("s")
+            && event.keystroke.modifiers.control
+            && event.keystroke.modifiers.alt
+        {
+            self.open_settings(cx);
+            return;
+        }
+        if event.keystroke.key == "escape" && (self.menu_open || self.settings_open) {
+            if self.settings_open {
+                self.cancel_settings(cx);
+            } else {
+                self.menu_open = false;
+                cx.notify();
+            }
         }
     }
 
@@ -742,13 +796,12 @@ impl Workbench {
         match scope {
             RuleScope::Global => upsert_rule(&mut self.settings.global_rules, rule),
             RuleScope::Project => {
-                let Some(root) = self.project.as_ref().map(|project| project.project.root()) else {
+                if self.project.is_none() {
                     return;
-                };
-                upsert_rule(&mut self.settings.project_mut(root).rules, rule);
+                }
+                upsert_rule(&mut self.project_settings.rules, rule);
             }
         }
-        self.persist_settings(cx);
         self.rebuild_project(cx);
     }
 
@@ -760,17 +813,39 @@ impl Workbench {
                 }
             }
             RuleScope::Project => {
-                let Some(root) = self.project.as_ref().map(|project| project.project.root()) else {
+                if self.project.is_none() {
                     return;
-                };
-                let rules = &mut self.settings.project_mut(root).rules;
-                if index < rules.len() {
-                    rules.remove(index);
+                }
+                if index < self.project_settings.rules.len() {
+                    self.project_settings.rules.remove(index);
                 }
             }
         }
-        self.persist_settings(cx);
         self.rebuild_project(cx);
+    }
+
+    fn persist_rule_scope(&mut self, scope: RuleScope, cx: &mut Context<Self>) {
+        if matches!(scope, RuleScope::Global) {
+            self.persist_settings(cx);
+            return;
+        }
+        let Some(store) = self.project_settings_store.clone() else {
+            self.settings_note = Some("当前项目配置位置不可用；项目规则未保存。".to_owned());
+            return;
+        };
+        let project_settings = self.project_settings.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move {
+                store.save(&project_settings).map_err(|error| error.to_string())
+            }).await;
+            let _ = this.update(cx, |workbench, cx| {
+                workbench.settings_note = Some(match result {
+                    Ok(()) => "项目规则已保存。".to_owned(),
+                    Err(error) => format!("保存项目规则失败：{error}"),
+                });
+                cx.notify();
+            });
+        }).detach();
     }
 
     /// Writes settings on the background executor and reports the outcome in the settings panel,
@@ -815,11 +890,7 @@ impl Workbench {
         };
         let root = project.root.clone();
         let global_rules = self.settings.global_rules.clone();
-        let project_rules = self
-            .settings
-            .project(project.project.root())
-            .map(|settings| settings.rules.clone())
-            .unwrap_or_default();
+        let project_rules = self.project_settings.rules.clone();
         let generation = self.generation;
         let task = cx.background_executor().spawn(async move {
             Project::with_rules(&root, global_rules, project_rules)
@@ -975,6 +1046,13 @@ impl Workbench {
             .child(disabled_icon_button(IconName::Bug, theme))
             .child(disabled_icon_button(IconName::Search, theme))
             .child(disabled_icon_button(IconName::Sparkles, theme))
+            .child(
+                icon_button("global-settings", IconName::Settings, theme).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.open_settings(cx);
+                    },
+                )),
+            )
             .child(window_buttons(theme))
     }
 
@@ -1090,25 +1168,14 @@ impl Workbench {
                     .border_b_1()
                     .border_color(rgb(theme.border))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("Project"))
-                    .child(
-                        icon_button("tree-settings", IconName::Settings, theme).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.settings_open = !this.settings_open;
-                                cx.notify();
-                            }),
-                        ),
-                    ),
+                    .child(div().w(px(28.))),
             )
             .child(
                 div()
                     .id("project-panel-scroll")
                     .flex_1()
                     .overflow_scrollbar()
-                    .child(if self.settings_open {
-                        self.render_settings(cx).into_any_element()
-                    } else {
-                        tree
-                    }),
+                    .child(tree),
             )
     }
 
@@ -1176,16 +1243,11 @@ impl Workbench {
             .into_any_element()
     }
 
-    fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_settings_content(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
         let preference = self.settings.ui.theme;
         let global_rules = self.settings.global_rules.clone();
-        let project_rules = self
-            .project
-            .as_ref()
-            .and_then(|project| self.settings.project(project.project.root()))
-            .map(|settings| settings.rules.clone())
-            .unwrap_or_default();
+        let project_rules = self.project_settings.rules.clone();
 
         div()
             .flex()
@@ -1314,6 +1376,73 @@ impl Workbench {
                 theme,
                 cx,
             ))
+    }
+
+    fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme();
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(0x00000066))
+            .child(
+                div()
+                    .w(px(820.))
+                    .h(px(620.))
+                    .flex()
+                    .flex_col()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(theme.border_strong))
+                    .bg(rgb(theme.background))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .h(px(42.))
+                            .px_4()
+                            .border_b_1()
+                            .border_color(rgb(theme.border))
+                            .child("设置")
+                            .child(div().text_color(rgb(theme.muted)).child(" · X IDEA"))
+                            .child(div().flex_1())
+                            .child(icon_button("settings-close", IconName::X, theme).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.cancel_settings(cx);
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("settings-dialog-content")
+                            .flex_1()
+                            .overflow_scrollbar()
+                            .child(self.render_settings_content(cx)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .h(px(48.))
+                            .px_3()
+                            .border_t_1()
+                            .border_color(rgb(theme.border))
+                            .child(action_button("确定", "确定", theme).on_click(cx.listener(
+                                |this, _, _, cx| this.apply_settings(true, cx),
+                            )))
+                            .child(action_button("取消", "取消", theme).on_click(cx.listener(
+                                |this, _, _, cx| this.cancel_settings(cx),
+                            )))
+                            .child(action_button("应用", "应用", theme).on_click(cx.listener(
+                                |this, _, _, cx| this.apply_settings(false, cx),
+                            ))),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1617,6 +1746,7 @@ impl Render for Workbench {
             .child(div().flex_1().overflow_hidden().child(vertical))
             .child(self.render_bottom_buttons(cx))
             .child(self.render_status_bar())
+            .when(self.settings_open, |root| root.child(self.render_settings(cx)))
     }
 }
 

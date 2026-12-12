@@ -21,7 +21,7 @@ pub use preview::{
 };
 pub use project::{DirectoryEntry, NodeKind, Project, ProjectError};
 pub use settings::{
-    ProjectSettings, RecoveryReason, SETTINGS_VERSION, SettingsError, SettingsLoad, SettingsStore,
+    ProjectSettings, ProjectSettingsStore, RecoveryReason, SETTINGS_VERSION, SettingsError, SettingsLoad, SettingsStore,
     ThemePreference, UiSettings, WorkspaceSettings,
 };
 pub use watcher::{WatchBatch, WatchError, WatchSuppression, WorkspaceWatcher};

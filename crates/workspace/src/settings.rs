@@ -1,10 +1,11 @@
-use crate::{FilterRule, NormalizedPath};
+use crate::FilterRule;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SETTINGS_VERSION: u32 = 1;
@@ -16,7 +17,7 @@ pub struct WorkspaceSettings {
     pub global_rules: Vec<FilterRule>,
     #[serde(default)]
     pub ui: UiSettings,
-    #[serde(default)]
+    #[serde(skip)]
     projects: BTreeMap<String, ProjectSettings>,
 }
 
@@ -28,6 +29,20 @@ impl Default for WorkspaceSettings {
             ui: UiSettings::default(),
             projects: BTreeMap::new(),
         }
+    }
+}
+
+impl WorkspaceSettings {
+    pub fn project(&self, root: &crate::NormalizedPath) -> Option<&ProjectSettings> {
+        self.projects.get(&root.settings_key())
+    }
+
+    pub fn project_mut(&mut self, root: &crate::NormalizedPath) -> &mut ProjectSettings {
+        self.projects.entry(root.settings_key()).or_default()
+    }
+
+    pub fn set_project_rules(&mut self, root: &crate::NormalizedPath, rules: Vec<FilterRule>) {
+        self.project_mut(root).rules = rules;
     }
 }
 
@@ -68,24 +83,6 @@ const fn default_bottom_height() -> u16 {
     180
 }
 
-impl WorkspaceSettings {
-    pub fn project(&self, root: &NormalizedPath) -> Option<&ProjectSettings> {
-        self.projects.get(&root.settings_key())
-    }
-
-    pub fn project_mut(&mut self, root: &NormalizedPath) -> &mut ProjectSettings {
-        self.projects.entry(root.settings_key()).or_default()
-    }
-
-    pub fn set_project_rules(&mut self, root: &NormalizedPath, rules: Vec<FilterRule>) {
-        self.project_mut(root).rules = rules;
-    }
-
-    pub fn remove_project(&mut self, root: &NormalizedPath) -> Option<ProjectSettings> {
-        self.projects.remove(&root.settings_key())
-    }
-}
-
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ProjectSettings {
     #[serde(default)]
@@ -97,13 +94,105 @@ pub struct SettingsStore {
     path: PathBuf,
 }
 
+#[derive(Clone, Debug)]
+pub struct ProjectSettingsStore {
+    path: PathBuf,
+}
+
+impl ProjectSettingsStore {
+    pub fn for_project(root: impl AsRef<Path>) -> Self {
+        Self::new(root.as_ref().join(".x-idea").join("settings.toml"))
+    }
+
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn load(&self) -> Result<ProjectSettingsLoad, SettingsError> {
+        load_toml(&self.path, ProjectSettings::default())
+    }
+
+    pub fn save(&self, settings: &ProjectSettings) -> Result<(), SettingsError> {
+        let project_root = self.path.parent().and_then(Path::parent).unwrap_or_else(|| Path::new("."));
+        ensure_git_exclude(project_root)?;
+        save_toml(&self.path, settings)
+    }
+}
+
+fn ensure_git_exclude(project_root: &Path) -> Result<(), SettingsError> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(project_root)
+        .args(["rev-parse", "--git-dir"])
+        .output();
+    let Ok(output) = output else { return Ok(()) };
+    if !output.status.success() { return Ok(()) }
+    let git_dir = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let git_dir = PathBuf::from(git_dir);
+    let git_dir = if git_dir.is_absolute() { git_dir } else { project_root.join(git_dir) };
+    let exclude = git_dir.join("info").join("exclude");
+    let existing = fs::read_to_string(&exclude).unwrap_or_default();
+    if existing.lines().any(|line| line.trim() == ".x-idea/") { return Ok(()) }
+    let parent = exclude.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|source| SettingsError::Io { path: parent.to_path_buf(), source })?;
+    let content = if existing.is_empty() { ".x-idea/\n".to_owned() } else { format!("{}{}\n", existing.trim_end(), "\n.x-idea/") };
+    fs::write(&exclude, content).map_err(|source| SettingsError::Io { path: exclude, source })
+}
+
+fn load_toml<T>(path: &Path, default: T) -> Result<SettingsLoadGeneric<T>, SettingsError>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(SettingsLoadGeneric { settings: default, recovered_backup: None, recovery_reason: None });
+        }
+        Err(source) => return Err(SettingsError::Io { path: path.to_path_buf(), source }),
+    };
+    let text = String::from_utf8(bytes).map_err(|error| SettingsError::TomlDeserialize(error.to_string()))?;
+    match toml::from_str::<T>(&text) {
+        Ok(settings) => Ok(SettingsLoadGeneric { settings, recovered_backup: None, recovery_reason: None }),
+        Err(error) => {
+            let backup = backup_path(path)?;
+            fs::rename(path, &backup).map_err(|source| SettingsError::Io { path: path.to_path_buf(), source })?;
+            Ok(SettingsLoadGeneric { settings: default, recovered_backup: Some(backup), recovery_reason: Some(RecoveryReason::Corrupt(error.to_string())) })
+        }
+    }
+}
+
+fn save_toml<T: Serialize>(path: &Path, settings: &T) -> Result<(), SettingsError> {
+    let bytes = toml::to_string_pretty(settings).map_err(SettingsError::TomlSerialize)?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|source| SettingsError::Io { path: parent.to_path_buf(), source })?;
+    let temporary = parent.join(format!(".settings.toml.tmp-{}", std::process::id()));
+    fs::write(&temporary, format!("{bytes}\n")).map_err(|source| SettingsError::Io { path: temporary.clone(), source })?;
+    fs::rename(&temporary, path).map_err(|source| SettingsError::Io { path: path.to_path_buf(), source })
+}
+
+fn backup_path(path: &Path) -> Result<PathBuf, SettingsError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("settings");
+    for attempt in 0..100u32 {
+        let backup = parent.join(format!("{stem}.corrupt-{}-{attempt}.toml", timestamp_nanos()));
+        if !backup.exists() { return Ok(backup); }
+    }
+    Err(SettingsError::TemporaryFileExhausted(parent.to_path_buf()))
+}
+
+pub type ProjectSettingsLoad = SettingsLoadGeneric<ProjectSettings>;
+
+#[derive(Clone, Debug)]
+pub struct SettingsLoadGeneric<T> { pub settings: T, pub recovered_backup: Option<PathBuf>, pub recovery_reason: Option<RecoveryReason> }
+
 impl SettingsStore {
     pub fn for_x_idea() -> Result<Self, SettingsError> {
-        let data_dir =
-            dirs::data_local_dir().ok_or(SettingsError::LocalDataDirectoryUnavailable)?;
-        Ok(Self::new(
-            data_dir.join("x-idea").join("workspace-settings.json"),
-        ))
+        let config_dir = dirs::config_dir().ok_or(SettingsError::LocalDataDirectoryUnavailable)?;
+        Ok(Self::new(config_dir.join("x-idea").join("settings.toml")))
     }
 
     /// Creates a store at an explicit path, primarily for portable callers and tests.
@@ -134,7 +223,8 @@ impl SettingsStore {
             }
         };
 
-        match serde_json::from_slice::<WorkspaceSettings>(&bytes) {
+        let text = String::from_utf8(bytes).map_err(|error| SettingsError::TomlDeserialize(error.to_string()))?;
+        match toml::from_str::<WorkspaceSettings>(&text) {
             Ok(settings) if settings.version == SETTINGS_VERSION => Ok(SettingsLoad {
                 settings,
                 recovered_backup: None,
@@ -159,12 +249,13 @@ impl SettingsStore {
         }
     }
 
-    /// Writes JSON through a same-directory temporary file and atomically replaces the destination.
+    /// Writes TOML through a same-directory temporary file and atomically replaces the destination.
     pub fn save(&self, settings: &WorkspaceSettings) -> Result<(), SettingsError> {
         if settings.version != SETTINGS_VERSION {
             return Err(SettingsError::UnsupportedVersion(settings.version));
         }
-        let bytes = serde_json::to_vec_pretty(settings).map_err(SettingsError::Serialize)?;
+        let text = toml::to_string_pretty(settings).map_err(SettingsError::TomlSerialize)?;
+        let bytes = text.as_bytes();
         let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent).map_err(|source| SettingsError::Io {
             path: parent.to_path_buf(),
@@ -204,7 +295,7 @@ impl SettingsStore {
             .path
             .file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or("workspace-settings.json");
+            .unwrap_or("settings.toml");
         for attempt in 0..100u32 {
             let candidate = parent.join(format!(
                 ".{file_name}.tmp-{}-{}-{attempt}",
@@ -235,10 +326,10 @@ impl SettingsStore {
             .path
             .file_stem()
             .and_then(|stem| stem.to_str())
-            .unwrap_or("workspace-settings");
+            .unwrap_or("settings");
         for attempt in 0..100u32 {
             let backup = parent.join(format!(
-                "{stem}.corrupt-{}-{attempt}.json",
+                "{stem}.corrupt-{}-{attempt}.toml",
                 timestamp_nanos()
             ));
             if backup.exists() {
@@ -271,7 +362,8 @@ pub enum RecoveryReason {
 pub enum SettingsError {
     LocalDataDirectoryUnavailable,
     UnsupportedVersion(u32),
-    Serialize(serde_json::Error),
+    TomlSerialize(toml::ser::Error),
+    TomlDeserialize(String),
     TemporaryFileExhausted(PathBuf),
     Io { path: PathBuf, source: io::Error },
 }
@@ -285,7 +377,8 @@ impl fmt::Display for SettingsError {
             Self::UnsupportedVersion(version) => {
                 write!(formatter, "unsupported settings version: {version}")
             }
-            Self::Serialize(error) => write!(formatter, "failed to serialize settings: {error}"),
+            Self::TomlSerialize(error) => write!(formatter, "failed to serialize settings: {error}"),
+            Self::TomlDeserialize(error) => write!(formatter, "failed to parse settings: {error}"),
             Self::TemporaryFileExhausted(path) => {
                 write!(
                     formatter,
@@ -301,9 +394,10 @@ impl fmt::Display for SettingsError {
 impl std::error::Error for SettingsError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Serialize(error) => Some(error),
+            Self::TomlSerialize(error) => Some(error),
             Self::Io { source, .. } => Some(source),
             Self::LocalDataDirectoryUnavailable
+            | Self::TomlDeserialize(_)
             | Self::UnsupportedVersion(_)
             | Self::TemporaryFileExhausted(_) => None,
         }

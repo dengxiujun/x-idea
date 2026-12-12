@@ -50,7 +50,7 @@ title: Rust IDEA 风格 IDE：目标与需求
 - 打开现有 Maven、Gradle Java 项目，浏览项目文件树（按目录展开、可配置隐藏/显示规则、跟随外部磁盘变化）并以只读方式预览文本文件；随后可查看、编辑和构建；提供 Java 定义、引用、实现、类型及调用层级等 IDEA 风格导航，以及项目文件与符号搜索。
 - 查看、编辑和高亮 Java、Maven/Gradle 构建脚本、XML、JSON、YAML、Markdown、properties、纯文本、HTML、CSS、JavaScript 与 TypeScript；按语言分别开关高亮，允许通过扩展增加语言支持。
 - 提供 IDEA 风格的 Git 图形工作流，包括状态、差异、日志、分支、同步、冲突处理、变基、cherry-pick 等操作；支持多个 change list、按改动块归组和仅提交所选列表。
-- 提供 IDEA 风格默认快捷键；允许导入 IDEA 导出的自定义快捷键设置，对无法映射的动作给出明确反馈。
+- 提供 IDEA 风格默认快捷键；IDEA 配置导入另行规划。
 - 安装、启用和禁用本 IDE 的原生插件；插件可以贡献命令/菜单、编辑器语言能力、工具窗口以及项目/构建能力。
 
 ## Non-Functional Requirements

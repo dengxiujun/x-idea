@@ -75,6 +75,32 @@ fn filter_precedence_can_explicitly_show_gitignored_and_builtin_directories() {
 }
 
 #[test]
+fn glob_rules_are_root_anchored_ordered_and_project_scoped() {
+    let temp = tempdir().unwrap();
+    fs::create_dir_all(temp.path().join("build/reports")).unwrap();
+    fs::write(temp.path().join("build/reports/a.log"), "a").unwrap();
+    fs::write(temp.path().join("root.log"), "root").unwrap();
+    fs::create_dir(temp.path().join(".x-idea")).unwrap();
+
+    let global = vec![
+        FilterRule::new("**/*.log", RuleAction::Hide).unwrap(),
+        FilterRule::new("build/reports/*.log", RuleAction::Show).unwrap(),
+    ];
+    let project = Project::with_rules(temp.path(), global, Vec::new()).unwrap();
+    assert!(names(project.read_root_children().unwrap()).contains(&"root.log".to_owned()));
+    let build = project
+        .read_root_children()
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.name == "build")
+        .unwrap();
+    let reports = project.read_children(build.path).unwrap().into_iter().next().unwrap();
+    assert!(names(project.read_children(reports.path).unwrap()).contains(&"a.log".to_owned()));
+    assert!(!names(project.read_root_children().unwrap()).contains(&".x-idea".to_owned()));
+    assert!(RelativeDirectoryPath::parse("foo**bar").is_err());
+}
+
+#[test]
 fn filter_paths_and_directory_reads_reject_escape_attempts() {
     assert!(RelativeDirectoryPath::parse("").is_err());
     assert!(RelativeDirectoryPath::parse("../outside").is_err());
@@ -171,29 +197,27 @@ fn preview_enforces_limit_and_detects_bom_binary_and_invalid_utf8() {
 }
 
 #[test]
-fn settings_persist_by_normalized_project_path_and_recover_corrupt_json() {
+fn settings_persist_as_toml_and_project_settings_are_separate() {
     let temp = tempdir().unwrap();
     let project_dir = temp.path().join("project");
     fs::create_dir(&project_dir).unwrap();
-    let normalized = NormalizedPath::canonicalize_directory(&project_dir).unwrap();
-    let settings_path = temp.path().join("data").join("workspace-settings.json");
+    let settings_path = temp.path().join("data").join("settings.toml");
     let store = SettingsStore::new(&settings_path);
+    let project_store = x_idea_workspace::ProjectSettingsStore::new(
+        project_dir.join(".x-idea").join("settings.toml"),
+    );
 
     let mut settings = WorkspaceSettings::default();
     settings.global_rules = vec![FilterRule::new("global-cache", RuleAction::Hide).unwrap()];
-    settings.set_project_rules(
-        &normalized,
-        vec![FilterRule::new("target", RuleAction::Show).unwrap()],
-    );
+    let project_settings = x_idea_workspace::ProjectSettings {
+        rules: vec![FilterRule::new("target", RuleAction::Show).unwrap()],
+    };
     store.save(&settings).unwrap();
-    store.save(&settings).unwrap();
+    project_store.save(&project_settings).unwrap();
 
     let loaded = store.load().unwrap();
     assert_eq!(loaded.settings, settings);
-    assert_eq!(
-        loaded.settings.project(&normalized).unwrap().rules[0].action,
-        RuleAction::Show
-    );
+    assert_eq!(project_store.load().unwrap().settings, project_settings);
     assert!(loaded.recovered_backup.is_none());
     assert!(
         fs::read_dir(settings_path.parent().unwrap())
@@ -205,7 +229,7 @@ fn settings_persist_by_normalized_project_path_and_recover_corrupt_json() {
                 .contains(".tmp-"))
     );
 
-    fs::write(&settings_path, b"{ definitely not json").unwrap();
+    fs::write(&settings_path, b"version = [").unwrap();
     let recovered = store.load().unwrap();
     assert_eq!(recovered.settings, WorkspaceSettings::default());
     assert!(matches!(
@@ -213,7 +237,7 @@ fn settings_persist_by_normalized_project_path_and_recover_corrupt_json() {
         Some(RecoveryReason::Corrupt(_))
     ));
     let backup = recovered.recovered_backup.unwrap();
-    assert_eq!(fs::read(backup).unwrap(), b"{ definitely not json");
+    assert_eq!(fs::read(backup).unwrap(), b"version = [");
     assert!(!settings_path.exists());
 }
 
@@ -227,16 +251,15 @@ fn names(entries: Vec<x_idea_workspace::DirectoryEntry>) -> Vec<String> {
 #[test]
 fn old_settings_default_ui_and_new_ui_values_round_trip() {
     let temp = tempdir().unwrap();
-    let settings_path = temp.path().join("workspace-settings.json");
+    let settings_path = temp.path().join("settings.toml");
     let store = SettingsStore::new(&settings_path);
 
     fs::write(
         &settings_path,
-        br#"{
-  "version": 1,
-  "global_rules": [],
-  "projects": {}
-}"#,
+        br#"version = 1
+
+global_rules = []
+"#,
     )
     .unwrap();
     let old = store.load().unwrap().settings;

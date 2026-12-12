@@ -1,6 +1,6 @@
+use globset::GlobBuilder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-use std::cmp::Ordering;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
@@ -52,10 +52,9 @@ impl RelativeDirectoryPath {
             return Err(FilterRuleError::Empty);
         }
 
-        Ok(Self {
-            normalized: components.join("/"),
-            components,
-        })
+        let normalized = components.join("/");
+        validate_glob(&normalized)?;
+        Ok(Self { normalized, components })
     }
 
     pub fn as_str(&self) -> &str {
@@ -66,22 +65,33 @@ impl RelativeDirectoryPath {
         self.components.iter().collect()
     }
 
-    fn match_depth(&self, relative: &Path) -> Option<usize> {
-        let path_components = relative
-            .components()
-            .filter_map(|component| match component {
-                Component::Normal(value) => value.to_str(),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        if path_components.len() < self.components.len() {
-            return None;
+    fn matches(&self, relative: &Path) -> bool {
+        let Ok(glob) = GlobBuilder::new(&self.normalized)
+            .literal_separator(true)
+            .case_insensitive(false)
+            .build()
+        else {
+            return false;
+        };
+        let matcher = glob.compile_matcher();
+        let rootless = self.normalized.strip_prefix("**/").and_then(|pattern| {
+            GlobBuilder::new(pattern).literal_separator(true).case_insensitive(false).build().ok()
+        });
+        let rootless = rootless.map(|glob| glob.compile_matcher());
+        let path = relative.to_string_lossy().replace('\\', "/");
+        if matcher.is_match(&path) || rootless.as_ref().is_some_and(|matcher| matcher.is_match(&path)) {
+            return true;
         }
-        self.components
-            .iter()
-            .zip(path_components)
-            .all(|(rule, path)| component_eq(rule, path))
-            .then_some(self.components.len())
+        let mut ancestor = PathBuf::new();
+        for component in relative.components() {
+            let Component::Normal(component) = component else { continue };
+            ancestor.push(component);
+            let ancestor = ancestor.to_string_lossy().replace('\\', "/");
+            if matcher.is_match(&ancestor) || rootless.as_ref().is_some_and(|matcher| matcher.is_match(&ancestor)) {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -108,6 +118,23 @@ impl<'de> Deserialize<'de> for RelativeDirectoryPath {
         let value = String::deserialize(deserializer)?;
         Self::parse(value).map_err(de::Error::custom)
     }
+}
+
+fn validate_glob(pattern: &str) -> Result<(), FilterRuleError> {
+    if pattern.contains('\\') || pattern.starts_with('!') || pattern.contains('{') || pattern.contains('}') {
+        return Err(FilterRuleError::InvalidPattern(pattern.to_owned()));
+    }
+    for segment in pattern.split('/') {
+        if segment.contains("**") && segment != "**" {
+            return Err(FilterRuleError::InvalidPattern(pattern.to_owned()));
+        }
+    }
+    GlobBuilder::new(pattern)
+        .literal_separator(true)
+        .case_insensitive(false)
+        .build()
+        .map(|_| ())
+        .map_err(|_| FilterRuleError::InvalidPattern(pattern.to_owned()))
 }
 
 #[cfg(windows)]
@@ -226,6 +253,12 @@ impl FilterEngine {
                 source: FilterSource::ProjectRule,
             };
         }
+        if is_protected_directory(relative) {
+            decision = FilterDecision {
+                visibility: Visibility::Hidden,
+                source: FilterSource::BuiltIn,
+            };
+        }
         decision
     }
 
@@ -244,25 +277,16 @@ impl From<RuleAction> for Visibility {
 }
 
 fn matching_action(rules: &[FilterRule], relative: &Path) -> Option<RuleAction> {
-    rules
-        .iter()
-        .filter_map(|rule| {
-            rule.path
-                .match_depth(relative)
-                .map(|depth| (depth, rule.action))
-        })
-        .max_by(|left, right| match left.0.cmp(&right.0) {
-            Ordering::Equal => action_priority(left.1).cmp(&action_priority(right.1)),
-            ordering => ordering,
-        })
-        .map(|(_, action)| action)
+    rules.iter().rev().find_map(|rule| {
+        rule.path.matches(relative)
+            .then_some(rule.action)
+    })
 }
 
-fn action_priority(action: RuleAction) -> u8 {
-    match action {
-        RuleAction::Hide => 0,
-        RuleAction::Show => 1,
-    }
+fn is_protected_directory(relative: &Path) -> bool {
+    relative.components().any(|component| {
+        matches!(component, Component::Normal(value) if value == ".git" || value == ".x-idea")
+    })
 }
 
 fn is_built_in_hidden(relative: &Path, is_dir: bool) -> bool {
@@ -289,6 +313,7 @@ pub enum FilterRuleError {
     Absolute(String),
     ParentTraversal(String),
     InvalidComponent(String),
+    InvalidPattern(String),
 }
 
 impl fmt::Display for FilterRuleError {
@@ -303,6 +328,9 @@ impl fmt::Display for FilterRuleError {
             }
             Self::InvalidComponent(component) => {
                 write!(formatter, "invalid filter path component: {component:?}")
+            }
+            Self::InvalidPattern(pattern) => {
+                write!(formatter, "invalid filter glob pattern: {pattern:?}")
             }
         }
     }
