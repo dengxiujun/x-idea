@@ -4,10 +4,11 @@ use crate::layout::{
     clamp_bottom_height, clamp_project_width,
 };
 use crate::preview_tabs::PreviewTabs;
-use crate::settings_flow::{SaveOutcome, SettingsSession};
+use crate::settings_flow::{SaveOutcome, SettingsSession, search_matches};
 use crate::theme::{ThemeKind, WorkbenchTheme, resolve_theme};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{ScrollbarMode, ScrollbarStyles, Theme as ScrollbarTheme};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -22,6 +23,25 @@ use x_idea_workspace::{
     SettingsStore, ThemePreference, WatchBatch, WatchSuppression, WorkspaceSettings,
     WorkspaceWatcher, load_preview,
 };
+
+/// Pages that exist in the dialog. Everything else is a disabled placeholder in the nav.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SettingsPage {
+    Appearance,
+    FileVisibility,
+}
+
+impl SettingsPage {
+    const fn breadcrumb(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Appearance => ("外观与行为", "外观"),
+            Self::FileVisibility => ("项目与文件", "文件可见性"),
+        }
+    }
+}
+
+/// Documented placeholder categories. They stay visible but cannot be opened.
+const UNAVAILABLE_CATEGORIES: &[&str] = &["快捷键", "插件", "版本控制", "工具", "高级设置"];
 
 pub struct Workbench {
     project: Option<ProjectView>,
@@ -40,6 +60,10 @@ pub struct Workbench {
     settings_notes: Vec<String>,
     settings_saving: bool,
     settings_confirm_discard: bool,
+    settings_page: SettingsPage,
+    settings_search: Entity<InputState>,
+    _settings_search_subscription: Subscription,
+    gear_menu_open: bool,
     system_dark: bool,
     status: String,
     generation: u64,
@@ -127,6 +151,12 @@ enum RuleScope {
 
 impl Workbench {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let settings_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索设置"));
+        let search_subscription = cx.subscribe(&settings_search, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         let settings_store = SettingsStore::for_x_idea().ok();
         let settings = WorkspaceSettings::default();
         let status = match &settings_store {
@@ -174,6 +204,10 @@ impl Workbench {
             settings_notes: Vec::new(),
             settings_saving: false,
             settings_confirm_discard: false,
+            settings_page: SettingsPage::Appearance,
+            settings_search,
+            _settings_search_subscription: search_subscription,
+            gear_menu_open: false,
             system_dark,
             status,
             generation: 0,
@@ -720,6 +754,7 @@ impl Workbench {
         self.settings_confirm_discard = false;
         self.settings_open = true;
         self.menu_open = false;
+        self.gear_menu_open = false;
         cx.notify();
     }
 
@@ -872,6 +907,11 @@ impl Workbench {
             && event.keystroke.modifiers.alt
         {
             self.open_settings(cx);
+            return;
+        }
+        if event.keystroke.key == "escape" && self.gear_menu_open && !self.settings_open {
+            self.gear_menu_open = false;
+            cx.notify();
             return;
         }
         if event.keystroke.key == "escape" && (self.menu_open || self.settings_open) {
@@ -1197,7 +1237,8 @@ impl Workbench {
             .child(
                 icon_button("global-settings", IconName::Settings, theme).on_click(cx.listener(
                     |this, _, _, cx| {
-                        this.open_settings(cx);
+                        this.gear_menu_open = !this.gear_menu_open;
+                        cx.notify();
                     },
                 )),
             )
@@ -1391,92 +1432,177 @@ impl Workbench {
             .into_any_element()
     }
 
-    fn render_settings_content(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn settings_query(&self, cx: &Context<Self>) -> String {
+        self.settings_search.read(cx).value().to_string()
+    }
+
+    fn render_settings_nav(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme();
+        let query = self.settings_query(cx);
+        let page = self.settings_page;
+
+        let mut nav = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w(px(238.))
+            .flex_none()
+            .h_full()
+            .px_2()
+            .py_2()
+            .bg(rgb(theme.raised))
+            .border_r_1()
+            .border_color(rgb(theme.border))
+            .child(
+                div()
+                    .h(px(30.))
+                    .mb_2()
+                    .child(Input::new(&self.settings_search)),
+            );
+
+        if search_matches(&query, "外观与行为 外观 theme appearance 主题 浅色 深色") {
+            nav = nav.child(nav_group("外观与行为", theme)).child(
+                settings_nav_item(
+                    "settings-nav-appearance",
+                    "外观",
+                    page == SettingsPage::Appearance,
+                    true,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.settings_page = SettingsPage::Appearance;
+                    cx.notify();
+                })),
+            );
+        }
+        if search_matches(
+            &query,
+            "项目与文件 文件可见性 visibility rules 规则 隐藏 显示",
+        ) {
+            nav = nav.child(nav_group("项目与文件", theme)).child(
+                settings_nav_item(
+                    "settings-nav-visibility",
+                    "文件可见性",
+                    page == SettingsPage::FileVisibility,
+                    true,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.settings_page = SettingsPage::FileVisibility;
+                    cx.notify();
+                })),
+            );
+        }
+        for category in UNAVAILABLE_CATEGORIES {
+            if search_matches(&query, category) {
+                nav = nav
+                    .child(nav_group(*category, theme))
+                    .child(settings_nav_item(
+                        format!("settings-nav-{category}"),
+                        format!("{category} · 尚未提供"),
+                        false,
+                        false,
+                        theme,
+                    ));
+            }
+        }
+        nav.into_any_element()
+    }
+
+    fn render_settings_appearance(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme();
         let preference = self.settings.ui.theme;
-        let global_rules = self.settings.global_rules.clone();
-        let project_rules = self.project_settings.rules.clone();
-
         div()
             .flex()
             .flex_col()
             .gap_3()
-            .p_3()
+            .child(section_title("主题", theme))
             .child(
                 div()
                     .flex()
-                    .flex_col()
                     .gap_2()
-                    .child(div().text_color(rgb(theme.muted)).child("外观 · 主题"))
                     .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                theme_choice(
-                                    "theme-system",
-                                    "跟随系统",
-                                    preference == ThemePreference::System,
-                                    theme,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.set_theme_preference(
-                                            ThemePreference::System,
-                                            window,
-                                            cx,
-                                        )
-                                    },
-                                )),
-                            )
-                            .child(
-                                theme_choice(
-                                    "theme-light",
-                                    "浅色",
-                                    preference == ThemePreference::Light,
-                                    theme,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.set_theme_preference(
-                                            ThemePreference::Light,
-                                            window,
-                                            cx,
-                                        )
-                                    },
-                                )),
-                            )
-                            .child(
-                                theme_choice(
-                                    "theme-dark",
-                                    "深色",
-                                    preference == ThemePreference::Dark,
-                                    theme,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.set_theme_preference(ThemePreference::Dark, window, cx)
-                                    },
-                                )),
-                            ),
+                        theme_choice(
+                            "theme-system",
+                            "跟随系统",
+                            preference == ThemePreference::System,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_theme_preference(ThemePreference::System, window, cx)
+                        })),
+                    )
+                    .child(
+                        theme_choice(
+                            "theme-light",
+                            "浅色",
+                            preference == ThemePreference::Light,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_theme_preference(ThemePreference::Light, window, cx)
+                        })),
+                    )
+                    .child(
+                        theme_choice(
+                            "theme-dark",
+                            "深色",
+                            preference == ThemePreference::Dark,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_theme_preference(ThemePreference::Dark, window, cx)
+                        })),
                     ),
             )
             .child(
                 div()
+                    .text_size(px(11.5))
                     .text_color(rgb(theme.muted))
-                    .child("项目规则覆盖全局规则；设置仅保存在本机，不写入仓库。"),
+                    .child("选择后立即预览整个工作台；“应用”或“确定”才保存，“取消”恢复原主题。"),
             )
-            .children(
-                self.settings_notes
-                    .iter()
-                    .map(|note| div().text_color(rgb(theme.warning)).child(note.clone())),
+            .child(div().h(px(1.)).w_full().bg(rgb(theme.border)))
+            .child(section_title("工作台布局", theme))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(theme.muted))
+                    .child("Project 栏宽度与底部工具区高度通过拖动边界调整并自动保存在本机，不在此重复提供表单。"),
             )
+            .into_any_element()
+    }
+
+    fn render_settings_visibility(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme();
+        let project_rules = self.project_settings.rules.clone();
+        let global_rules = self.settings.global_rules.clone();
+        let project_open = self.project.is_some();
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(theme.muted))
+                    .child("仅影响 Project 树 · 项目规则覆盖全局规则 · 同组从上到下，最后匹配者生效。"),
+            )
+            .child(section_title("规则来源（只读）", theme))
+            .child(read_only_row(
+                "内置隐藏：target、build、out、.gradle、.idea、node_modules；.git/ 与 .x-idea/ 始终保护",
+                theme,
+            ))
+            .child(read_only_row(
+                "项目根 .gitignore：参与基础判定，不在此编辑",
+                theme,
+            ))
+            .child(div().h(px(1.)).w_full().bg(rgb(theme.border)))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(div().text_color(rgb(theme.muted)).child("添加规则"))
+                    .child(section_title("添加规则", theme))
                     .child(
                         div()
                             .flex()
@@ -1496,20 +1622,29 @@ impl Workbench {
                                     }),
                                 ),
                             )
-                            .child(
-                                action_button("add-project-hide", "项目隐藏", theme).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.add_rule(RuleScope::Project, RuleAction::Hide, cx)
-                                    }),
-                                ),
-                            )
-                            .child(
-                                action_button("add-project-show", "项目显示", theme).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.add_rule(RuleScope::Project, RuleAction::Show, cx)
-                                    }),
-                                ),
-                            ),
+                            .when(project_open, |row| {
+                                row.child(
+                                    action_button("add-project-hide", "项目隐藏", theme).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.add_rule(RuleScope::Project, RuleAction::Hide, cx)
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    action_button("add-project-show", "项目显示", theme).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.add_rule(RuleScope::Project, RuleAction::Show, cx)
+                                        }),
+                                    ),
+                                )
+                            })
+                            .when(!project_open, |row| {
+                                row.child(
+                                    div()
+                                        .text_color(rgb(theme.disabled))
+                                        .child("未打开项目：项目规则不可编辑"),
+                                )
+                            }),
                     ),
             )
             .child(rule_group(
@@ -1526,10 +1661,64 @@ impl Workbench {
                 theme,
                 cx,
             ))
+            .into_any_element()
+    }
+
+    fn render_gear_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme();
+        div()
+            .absolute()
+            .top(px(40.))
+            .right(px(96.))
+            .w(px(216.))
+            .p_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(theme.border_strong))
+            .bg(rgb(theme.background))
+            .occlude()
+            .child(
+                div()
+                    .id("gear-menu-settings")
+                    .flex()
+                    .items_center()
+                    .h(px(28.))
+                    .px_2()
+                    .rounded_sm()
+                    .hover(move |item| item.bg(rgb(theme.hover)))
+                    .cursor_pointer()
+                    .child(IconName::Settings)
+                    .child(div().ml_2().child("设置…"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(11.))
+                            .text_color(rgb(theme.muted))
+                            .child("Ctrl+Alt+S"),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.gear_menu_open = false;
+                        this.open_settings(cx);
+                    })),
+            )
+            .child(menu_placeholder("项目结构", theme))
+            .child(menu_placeholder("插件", theme))
+            .into_any_element()
     }
 
     fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme();
+        let (group, page_title) = self.settings_page.breadcrumb();
+        let project_name = self
+            .project
+            .as_ref()
+            .map(|project| project.name.clone())
+            .unwrap_or_else(|| "未打开项目".to_owned());
+        let page_body = match self.settings_page {
+            SettingsPage::Appearance => self.render_settings_appearance(cx),
+            SettingsPage::FileVisibility => self.render_settings_visibility(cx),
+        };
+
         div()
             .absolute()
             .inset_0()
@@ -1541,7 +1730,7 @@ impl Workbench {
             .occlude()
             .child(
                 div()
-                    .w(px(820.))
+                    .w(px(830.))
                     .h(px(620.))
                     .flex()
                     .flex_col()
@@ -1558,7 +1747,11 @@ impl Workbench {
                             .border_b_1()
                             .border_color(rgb(theme.border))
                             .child("设置")
-                            .child(div().text_color(rgb(theme.muted)).child(" · X IDEA"))
+                            .child(
+                                div()
+                                    .text_color(rgb(theme.muted))
+                                    .child(format!(" — {project_name}")),
+                            )
                             .child(div().flex_1())
                             .child(icon_button("settings-close", IconName::X, theme).on_click(
                                 cx.listener(|this, _, _, cx| this.request_close_settings(cx)),
@@ -1566,10 +1759,40 @@ impl Workbench {
                     )
                     .child(
                         div()
-                            .id("settings-dialog-content")
+                            .flex()
                             .flex_1()
-                            .overflow_scrollbar()
-                            .child(self.render_settings_content(cx)),
+                            .min_h(px(0.))
+                            .child(self.render_settings_nav(cx))
+                            .child(
+                                div()
+                                    .id("settings-page-scroll")
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_h(px(0.))
+                                    .p_4()
+                                    .gap_2()
+                                    .overflow_scrollbar()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(theme.muted))
+                                            .child(format!("{group} › {page_title}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(16.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(page_title),
+                                    )
+                                    .child(page_body)
+                                    .children(self.settings_notes.iter().map(|note| {
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(theme.warning))
+                                            .child(note.clone())
+                                    })),
+                            ),
                     )
                     .child(
                         div()
@@ -1581,6 +1804,13 @@ impl Workbench {
                             .px_3()
                             .border_t_1()
                             .border_color(rgb(theme.border))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme.muted))
+                                    .child("设置仅保存在本机"),
+                            )
+                            .child(div().flex_1())
                             .child(self.render_settings_confirm(cx))
                             .child(action_button("确定", "确定", theme).on_click(
                                 cx.listener(|this, _, _, cx| this.apply_settings(true, cx)),
@@ -1595,7 +1825,6 @@ impl Workbench {
             )
             .into_any_element()
     }
-
     fn render_settings_confirm(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme();
         if self.settings_saving {
@@ -1929,6 +2158,9 @@ impl Render for Workbench {
             .child(div().flex_1().overflow_hidden().child(vertical))
             .child(self.render_bottom_buttons(cx))
             .child(self.render_status_bar())
+            .when(self.gear_menu_open, |root| {
+                root.child(self.render_gear_menu(cx))
+            })
             .when(self.settings_open, |root| {
                 root.child(self.render_settings(cx))
             })
@@ -2322,4 +2554,80 @@ fn save_project(
         Ok(_) => store.save(settings).map_err(|error| error.to_string()),
         Err(error) => Err(format!("无法确保 .x-idea/ 不被提交：{error}")),
     }
+}
+
+fn section_title(label: impl Into<SharedString>, theme: WorkbenchTheme) -> Div {
+    div()
+        .text_size(px(12.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(theme.text_dim))
+        .child(label.into())
+}
+
+fn nav_group(label: impl Into<SharedString>, theme: WorkbenchTheme) -> Div {
+    div()
+        .mt_2()
+        .px_2()
+        .py_1()
+        .text_size(px(11.5))
+        .text_color(rgb(theme.muted))
+        .child(label.into())
+}
+
+fn settings_nav_item(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    enabled: bool,
+    theme: WorkbenchTheme,
+) -> Stateful<Div> {
+    let item = div()
+        .id(id)
+        .flex()
+        .items_center()
+        .h(px(26.))
+        .pl(px(14.))
+        .pr_2()
+        .rounded_sm()
+        .text_size(px(12.))
+        .when(selected, |item| {
+            item.bg(rgb(theme.accent_soft))
+                .text_color(rgb(theme.accent))
+                .font_weight(FontWeight::SEMIBOLD)
+        })
+        .when(!selected && enabled, |item| {
+            item.text_color(rgb(theme.text_dim))
+        })
+        .when(!enabled, |item| item.text_color(rgb(theme.disabled)))
+        .when(enabled, |item| {
+            item.cursor_pointer()
+                .hover(move |item| item.bg(rgb(theme.hover)))
+        })
+        .child(label.into());
+    item
+}
+
+fn read_only_row(text: impl Into<SharedString>, theme: WorkbenchTheme) -> Div {
+    div()
+        .w_full()
+        .px_2()
+        .py_1()
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(theme.border))
+        .bg(rgb(theme.raised))
+        .text_size(px(11.5))
+        .text_color(rgb(theme.muted))
+        .child(text.into())
+}
+
+fn menu_placeholder(label: &'static str, theme: WorkbenchTheme) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .h(px(28.))
+        .px_2()
+        .text_color(rgb(theme.disabled))
+        .child(label)
+        .child(div().flex_1().text_size(px(11.)).child("尚未提供"))
 }

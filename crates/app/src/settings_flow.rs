@@ -235,3 +235,28 @@ mod tests {
         assert_eq!(partial.reports().len(), 1);
     }
 }
+
+/// Navigation search: empty query matches everything, otherwise a case-insensitive substring of
+/// the item's keywords.
+pub fn search_matches(query: &str, keywords: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    query.is_empty() || keywords.to_lowercase().contains(&query)
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::search_matches;
+
+    #[test]
+    fn empty_query_keeps_every_item() {
+        assert!(search_matches("", "外观 theme appearance"));
+        assert!(search_matches("   ", "外观"));
+    }
+
+    #[test]
+    fn matches_labels_and_english_keywords_case_insensitively() {
+        assert!(search_matches("可见", "文件可见性 visibility rules"));
+        assert!(search_matches("THEME", "外观 theme"));
+        assert!(!search_matches("plugin", "外观 theme"));
+    }
+}
