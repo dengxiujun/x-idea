@@ -771,8 +771,7 @@ impl Workbench {
     /// At most one save is in flight; later changes coalesce into a single follow-up save.
     fn persist_settings(&mut self, cx: &mut Context<Self>) {
         let Some(store) = self.settings_store.clone() else {
-            self.settings_note =
-                Some("设置目录不可用：规则仅在本次运行内生效，不会被保存。".to_owned());
+            self.settings_note = Some("设置目录不可用：本次更改只在当前运行内生效。".to_owned());
             return;
         };
         if self.settings_saving {
@@ -790,8 +789,8 @@ impl Workbench {
             let _ = this.update(cx, |workbench, cx| {
                 workbench.settings_saving = false;
                 workbench.settings_note = Some(match result {
-                    Ok(()) => "规则已保存到本机设置。".to_owned(),
-                    Err(error) => format!("保存规则失败：{error}"),
+                    Ok(()) => "设置已保存到本机。".to_owned(),
+                    Err(error) => format!("保存设置失败：{error}"),
                 });
                 cx.notify();
                 if workbench.settings_dirty {
@@ -924,9 +923,10 @@ impl Workbench {
             )
             .child(disabled_icon_button(IconName::Play, theme))
             .child(disabled_icon_button(IconName::Bug, theme))
-            .child(div().flex_1())
+            .child(titlebar_drag_region())
             .child(disabled_icon_button(IconName::Search, theme))
             .child(disabled_icon_button(IconName::Sparkles, theme))
+            .child(window_buttons(theme))
     }
 
     fn render_classic_menu(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1025,9 +1025,7 @@ impl Workbench {
         div()
             .flex()
             .flex_col()
-            .w(px(300.))
-            .flex_none()
-            .h_full()
+            .size_full()
             .bg(rgb(theme.background))
             .border_r_1()
             .border_color(rgb(theme.border))
@@ -1378,7 +1376,27 @@ impl Workbench {
             .child(content)
     }
 
-    fn render_bottom_tools(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_bottom_content(&self) -> impl IntoElement {
+        let theme = self.theme();
+        let label = self.bottom_tool.map(BottomTool::label).unwrap_or_default();
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .gap_2()
+            .p_3()
+            .bg(rgb(theme.background))
+            .border_t_1()
+            .border_color(rgb(theme.border))
+            .child(label)
+            .child(
+                div()
+                    .text_color(rgb(theme.muted))
+                    .child(format!("{label} 工具窗口尚未实现。")),
+            )
+    }
+
+    fn render_bottom_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
         let tools = [
             BottomTool::Problems,
@@ -1387,65 +1405,38 @@ impl Workbench {
         ];
         div()
             .flex()
-            .flex_col()
-            .when_some(self.bottom_tool, |area, tool| {
-                area.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .h(px(140.))
-                        .p_3()
-                        .bg(rgb(theme.background))
-                        .border_t_1()
-                        .border_color(rgb(theme.border))
-                        .child(tool.label())
-                        .child(
-                            div()
-                                .text_color(rgb(theme.muted))
-                                .child(format!("{} 工具窗口尚未实现。", tool.label())),
-                        ),
-                )
-            })
-            .child(
+            .items_center()
+            .gap_1()
+            .h(px(30.))
+            .flex_none()
+            .px_2()
+            .bg(rgb(theme.background))
+            .border_t_1()
+            .border_color(rgb(theme.border))
+            .children(tools.into_iter().map(|tool| {
+                let selected = self.bottom_tool == Some(tool);
                 div()
+                    .id(format!("bottom-tool-{}", tool.label()))
                     .flex()
                     .items_center()
                     .gap_1()
-                    .h(px(30.))
+                    .h(px(28.))
                     .px_2()
-                    .bg(rgb(theme.background))
-                    .border_t_1()
-                    .border_color(rgb(theme.border))
-                    .children(tools.into_iter().map(|tool| {
-                        let selected = self.bottom_tool == Some(tool);
-                        div()
-                            .id(format!("bottom-tool-{}", tool.label()))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .h(px(28.))
-                            .px_2()
-                            .text_size(px(12.))
-                            .text_color(rgb(if selected { theme.text } else { theme.muted }))
-                            .when(selected, |button| {
-                                button.border_b_2().border_color(rgb(theme.accent))
-                            })
-                            .hover(move |button| button.bg(rgb(theme.hover)))
-                            .cursor_pointer()
-                            .child(match tool {
-                                BottomTool::Problems => IconName::TriangleAlert,
-                                BottomTool::Build => IconName::Hammer,
-                                BottomTool::Terminal => IconName::Terminal,
-                            })
-                            .child(tool.label())
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.toggle_bottom_tool(tool, cx)
-                                }),
-                            )
-                    })),
-            )
+                    .text_size(px(12.))
+                    .text_color(rgb(if selected { theme.text } else { theme.muted }))
+                    .when(selected, |button| {
+                        button.border_b_2().border_color(rgb(theme.accent))
+                    })
+                    .hover(move |button| button.bg(rgb(theme.hover)))
+                    .cursor_pointer()
+                    .child(match tool {
+                        BottomTool::Problems => IconName::TriangleAlert,
+                        BottomTool::Build => IconName::Hammer,
+                        BottomTool::Terminal => IconName::Terminal,
+                    })
+                    .child(tool.label())
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_bottom_tool(tool, cx)))
+            }))
     }
 
     fn render_status_bar(&self) -> impl IntoElement {
@@ -1481,6 +1472,80 @@ impl Workbench {
 impl Render for Workbench {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
+        let project_width = self.settings.ui.project_width.clamp(220, 600);
+        let bottom_height = self.settings.ui.bottom_height.clamp(100, 480);
+        let bottom_visible = self.bottom_tool.is_some();
+        let workbench = cx.entity();
+        let horizontal = gpui_kit::base::h_resizable("workbench-horizontal")
+            .on_resize({
+                let workbench = workbench.clone();
+                move |state, _, cx| {
+                    let Some(width) = state.read(cx).sizes().first().copied() else {
+                        return;
+                    };
+                    let width = u32::from(width).clamp(220, 600) as u16;
+                    workbench.update(cx, |workbench, cx| {
+                        if workbench.settings.ui.project_width != width {
+                            workbench.settings.ui.project_width = width;
+                            workbench.persist_settings(cx);
+                        }
+                    });
+                }
+            })
+            .child(
+                gpui_kit::base::resizable_panel()
+                    .size(px(project_width as f32))
+                    .size_range(px(220.)..px(600.))
+                    .fixed()
+                    .flex_none()
+                    .child(self.render_project_panel(cx)),
+            )
+            .child(
+                gpui_kit::base::resizable_panel().child(
+                    div()
+                        .flex()
+                        .size_full()
+                        .overflow_hidden()
+                        .child(self.render_editor(cx))
+                        .child(right_tool_stripe(theme)),
+                ),
+            );
+        let main_content = div()
+            .flex()
+            .size_full()
+            .overflow_hidden()
+            .child(left_tool_stripe(theme))
+            .child(horizontal);
+        let vertical = gpui_kit::base::v_resizable("workbench-vertical")
+            .on_resize({
+                let workbench = workbench.clone();
+                move |state, _, cx| {
+                    if !bottom_visible {
+                        return;
+                    }
+                    let Some(height) = state.read(cx).sizes().get(1).copied() else {
+                        return;
+                    };
+                    let height = u32::from(height).clamp(100, 480) as u16;
+                    workbench.update(cx, |workbench, cx| {
+                        if workbench.settings.ui.bottom_height != height {
+                            workbench.settings.ui.bottom_height = height;
+                            workbench.persist_settings(cx);
+                        }
+                    });
+                }
+            })
+            .child(gpui_kit::base::resizable_panel().child(main_content))
+            .child(
+                gpui_kit::base::resizable_panel()
+                    .visible(bottom_visible)
+                    .size(px(bottom_height as f32))
+                    .size_range(px(100.)..px(480.))
+                    .fixed()
+                    .flex_none()
+                    .child(self.render_bottom_content()),
+            );
+
         div()
             .flex()
             .flex_col()
@@ -1493,19 +1558,67 @@ impl Render for Workbench {
             .on_key_down(cx.listener(|this, event, _, cx| this.handle_key_down(event, cx)))
             .child(self.render_header(cx))
             .child(self.render_classic_menu(cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .overflow_hidden()
-                    .child(left_tool_stripe(theme))
-                    .child(self.render_project_panel(cx))
-                    .child(self.render_editor(cx))
-                    .child(right_tool_stripe(theme)),
-            )
-            .child(self.render_bottom_tools(cx))
+            .child(div().flex_1().overflow_hidden().child(vertical))
+            .child(self.render_bottom_buttons(cx))
             .child(self.render_status_bar())
     }
+}
+
+#[cfg(target_os = "windows")]
+fn titlebar_drag_region() -> AnyElement {
+    div()
+        .flex_1()
+        .h_full()
+        .window_control_area(WindowControlArea::Drag)
+        .into_any_element()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn titlebar_drag_region() -> AnyElement {
+    div().flex_1().into_any_element()
+}
+
+#[cfg(target_os = "windows")]
+fn window_buttons(theme: WorkbenchTheme) -> AnyElement {
+    div()
+        .flex()
+        .h_full()
+        .child(
+            window_button("window-minimize", IconName::Minus, theme)
+                .window_control_area(WindowControlArea::Min)
+                .on_click(|_, window, _| window.minimize_window()),
+        )
+        .child(
+            window_button("window-maximize", IconName::Square, theme)
+                .window_control_area(WindowControlArea::Max)
+                .on_click(|_, window, _| window.zoom_window()),
+        )
+        .child(
+            window_button("window-close", IconName::X, theme)
+                .window_control_area(WindowControlArea::Close)
+                .hover(|button| button.bg(rgb(0xe81123)).text_color(rgb(0xffffff)))
+                .on_click(|_, window, _| window.remove_window()),
+        )
+        .into_any_element()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn window_buttons(_: WorkbenchTheme) -> AnyElement {
+    div().into_any_element()
+}
+
+#[cfg(target_os = "windows")]
+fn window_button(id: &'static str, icon: IconName, theme: WorkbenchTheme) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(46.))
+        .h(px(40.))
+        .text_color(rgb(theme.text_dim))
+        .hover(move |button| button.bg(rgb(theme.hover)))
+        .child(icon)
 }
 
 fn icon_button(id: impl Into<ElementId>, icon: IconName, theme: WorkbenchTheme) -> Stateful<Div> {
