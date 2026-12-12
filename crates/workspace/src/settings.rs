@@ -80,7 +80,7 @@ impl Default for ProjectSettings {
     }
 }
 
-trait VersionedSettings: Default + DeserializeOwned + Serialize {
+pub(crate) trait VersionedSettings: Default + DeserializeOwned + Serialize {
     fn version(&self) -> u32;
 }
 
@@ -188,13 +188,13 @@ impl ProjectSettingsStore {
 }
 
 #[derive(Clone, Debug)]
-struct GenericSettingsLoad<T> {
-    settings: T,
-    recovered_backup: Option<PathBuf>,
-    recovery_reason: Option<RecoveryReason>,
+pub(crate) struct GenericSettingsLoad<T> {
+    pub(crate) settings: T,
+    pub(crate) recovered_backup: Option<PathBuf>,
+    pub(crate) recovery_reason: Option<RecoveryReason>,
 }
 
-fn load_versioned<T: VersionedSettings>(
+pub(crate) fn load_versioned<T: VersionedSettings>(
     path: &Path,
 ) -> Result<GenericSettingsLoad<T>, SettingsError> {
     let bytes = match fs::read(path) {
@@ -247,7 +247,10 @@ fn recover_invalid<T: Default>(
     })
 }
 
-fn save_versioned<T: VersionedSettings>(path: &Path, settings: &T) -> Result<(), SettingsError> {
+pub(crate) fn save_versioned<T: VersionedSettings>(
+    path: &Path,
+    settings: &T,
+) -> Result<(), SettingsError> {
     if settings.version() != SETTINGS_VERSION {
         return Err(SettingsError::UnsupportedVersion(settings.version()));
     }

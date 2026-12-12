@@ -7,6 +7,7 @@ mod filter;
 mod path;
 mod preview;
 mod project;
+mod recent;
 mod settings;
 mod watcher;
 
@@ -20,6 +21,9 @@ pub use preview::{
     PreviewUnavailableReason, load_preview,
 };
 pub use project::{DirectoryEntry, NodeKind, Project, ProjectError};
+pub use recent::{
+    RECENT_PROJECTS_LIMIT, RecentProject, RecentProjects, RecentProjectsLoad, RecentProjectsStore,
+};
 pub use settings::{
     ProjectSettings, ProjectSettingsLoad, ProjectSettingsStore, RecoveryReason, SETTINGS_VERSION,
     SettingsError, SettingsLoad, SettingsStore, ThemePreference, UiSettings, WorkspaceSettings,

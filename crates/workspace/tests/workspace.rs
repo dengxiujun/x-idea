@@ -2,8 +2,9 @@ use std::fs;
 use tempfile::tempdir;
 use x_idea_workspace::{
     FilterRule, MAX_PREVIEW_BYTES, NodeKind, NormalizedPath, PreviewContent,
-    PreviewUnavailableReason, Project, ProjectError, RecoveryReason, RuleAction, RulePattern,
-    SettingsStore, ThemePreference, WorkspaceSettings, load_preview,
+    PreviewUnavailableReason, Project, ProjectError, RECENT_PROJECTS_LIMIT, RecentProjects,
+    RecentProjectsStore, RecoveryReason, RuleAction, RulePattern, SettingsStore, ThemePreference,
+    WorkspaceSettings, load_preview,
 };
 
 #[test]
@@ -407,6 +408,83 @@ fn saving_settings_never_touches_gitignore_or_other_project_files() {
         fs::read_to_string(project_dir.join(".gitignore")).unwrap(),
         "ignored/\n"
     );
+}
+
+#[test]
+fn recent_projects_round_trip_and_promote_without_duplicates() {
+    let temp = tempdir().unwrap();
+    let store = RecentProjectsStore::new(temp.path().join("recent-projects.toml"));
+    assert!(store.load().unwrap().projects.projects.is_empty());
+
+    let mut projects = RecentProjects::default();
+    projects.record("/workspace/alpha", 10);
+    projects.record("/workspace/beta", 20);
+    store.save(&projects).unwrap();
+    projects.record("/workspace/alpha", 30);
+    store.save(&projects).unwrap();
+
+    let loaded = store.load().unwrap().projects;
+    assert_eq!(
+        loaded
+            .projects
+            .iter()
+            .map(|entry| entry.path.to_string_lossy().into_owned())
+            .collect::<Vec<_>>(),
+        ["/workspace/alpha", "/workspace/beta"]
+    );
+    assert_eq!(loaded.projects[0].opened_at, 30);
+    assert_eq!(loaded.projects[1].opened_at, 20);
+    assert!(loaded.projects[0].name() != "".to_owned());
+}
+
+#[test]
+fn recent_projects_are_capped_and_removable() {
+    let temp = tempdir().unwrap();
+    let store = RecentProjectsStore::new(temp.path().join("recent-projects.toml"));
+    let mut projects = RecentProjects::default();
+    for index in 0..(RECENT_PROJECTS_LIMIT + 5) {
+        projects.record(format!("/workspace/p{index}"), index as u64);
+    }
+    store.save(&projects).unwrap();
+
+    let loaded = store.load().unwrap().projects;
+    assert_eq!(loaded.projects.len(), RECENT_PROJECTS_LIMIT);
+    assert_eq!(
+        loaded.projects[0].path.to_string_lossy(),
+        format!("/workspace/p{}", RECENT_PROJECTS_LIMIT + 4)
+    );
+
+    let mut removable = loaded;
+    assert!(removable.remove(std::path::Path::new("/workspace/p10")));
+    assert!(!removable.remove(std::path::Path::new("/workspace/missing")));
+    store.save(&removable).unwrap();
+    assert!(
+        !store
+            .load()
+            .unwrap()
+            .projects
+            .projects
+            .iter()
+            .any(|entry| entry.path.to_string_lossy() == "/workspace/p10")
+    );
+}
+
+#[test]
+fn corrupt_recent_projects_recover_with_a_backup() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("recent-projects.toml");
+    let store = RecentProjectsStore::new(&path);
+    fs::write(&path, b"version = [").unwrap();
+
+    let recovered = store.load().unwrap();
+    assert!(recovered.projects.projects.is_empty());
+    assert!(matches!(
+        recovered.recovery_reason,
+        Some(RecoveryReason::Corrupt(_))
+    ));
+    let backup = recovered.recovered_backup.unwrap();
+    assert_eq!(fs::read(backup).unwrap(), b"version = [");
+    assert!(!path.exists());
 }
 
 #[test]
