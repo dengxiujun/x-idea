@@ -29,7 +29,7 @@ Java 语义分析与导航由 Rust 实现，可复用开源 Rust 解析器和基
 
 ## Workbench shell
 
-已批准的视觉与交互基准存档于 [IDEA New UI 深浅双主题设计稿 v3](docs/design/workbench-ui-design-v3.html)。设置功能的已批准入口、模态窗口、分类导航、主题与文件可见性页面，分别见 [设置界面浅色设计稿](docs/design/settings-redesign-v1.html) 和 [设置界面深色设计稿](docs/design/settings-redesign-dark-v1.html)。后续界面修改应先更新相关设计稿，再同步实现与本节契约。
+已批准的视觉与交互基准存档于 [IDEA New UI 深浅双主题设计稿 v3](docs/design/workbench-ui-design-v3.html)。设置功能的已批准入口、模态窗口、分类导航、主题与文件可见性页面，分别见 [设置界面浅色设计稿](docs/design/settings-redesign-v1.html) 和 [设置界面深色设计稿](docs/design/settings-redesign-dark-v1.html)。设置的持久化契约、主题与尺寸字段、规则匹配与优先级，见 [工作区文件服务规范](crates/workspace/SPEC.md)；本节只描述界面入口与呈现，不重复该契约。后续界面修改应先更新相关设计稿，再同步实现与本节契约。
 
 应用以一套布局组件呈现 IDEA New UI 风格工作台，深浅主题只是同一组颜色令牌的两套取值。主题默认跟随系统并观察运行时外观变化，也可显式固定浅色或深色；切换主题不重置项目、标签或面板状态。通用图标来自 gpui-kit 的 Lucide 资源，文件类型标识由项目自有绘制提供，不依赖 IntelliJ 素材。
 
