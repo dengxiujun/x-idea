@@ -707,6 +707,11 @@ impl Workbench {
                     }
                     Err(error) => {
                         workbench.status = format!("打开项目失败：{error}");
+                        // The previous project is already released, so stay on the welcome
+                        // screen and show the reason next to the list.
+                        if workbench.project.is_none() {
+                            workbench.view = WorkbenchView::Welcome;
+                        }
                     }
                 }
                 cx.notify();
