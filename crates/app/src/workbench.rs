@@ -31,11 +31,59 @@ use x_idea_workspace::{
     load_preview,
 };
 
-/// Which of the two application surfaces the single window shows.
+/// What a window is for. The launcher and the workbench are separate windows so each can
+/// open at its own size and centred on the display.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum WorkbenchView {
+enum WorkbenchMode {
     Welcome,
-    Project,
+    Workbench,
+}
+
+pub(crate) struct LoadedProject {
+    pub(crate) project: Arc<Project>,
+    pub(crate) root: PathBuf,
+    pub(crate) branch: Option<String>,
+    pub(crate) root_children: Vec<DirectoryEntry>,
+    pub(crate) watcher: WorkspaceWatcher,
+    pub(crate) settings_store: ProjectSettingsStore,
+    pub(crate) settings: ProjectSettings,
+}
+
+/// Launcher window: compact, centred, no project.
+pub fn welcome_window_options(cx: &mut App) -> WindowOptions {
+    window_options(cx, 900., 600.)
+}
+
+/// Workbench window: the size a project needs, also centred at creation.
+pub fn project_window_options(cx: &mut App) -> WindowOptions {
+    window_options(cx, 1400., 900.)
+}
+
+fn window_options(cx: &mut App, width: f32, height: f32) -> WindowOptions {
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(width), px(height)),
+            cx,
+        ))),
+        window_min_size: Some(size(px(720.), px(480.))),
+        ..WindowOptions::default()
+    };
+    #[cfg(target_os = "windows")]
+    {
+        WindowOptions {
+            titlebar: Some(TitlebarOptions {
+                title: Some("X IDEA".into()),
+                appears_transparent: true,
+                ..TitlebarOptions::default()
+            }),
+            ..options
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        options
+    }
 }
 
 /// Pages that exist in the dialog. Everything else is a disabled placeholder in the nav.
@@ -57,12 +105,9 @@ impl SettingsPage {
 /// Documented placeholder categories. They stay visible but cannot be opened.
 const UNAVAILABLE_CATEGORIES: &[&str] = &["快捷键", "插件", "版本控制", "工具", "高级设置"];
 
-/// Window size for the launcher and for the workbench; each view switch applies its preset.
-const WELCOME_WINDOW_SIZE: (f32, f32) = (900., 600.);
-const WORKBENCH_WINDOW_SIZE: (f32, f32) = (1400., 900.);
-
 pub struct Workbench {
-    view: WorkbenchView,
+    mode: WorkbenchMode,
+    window_handle: AnyWindowHandle,
     recent_store: Option<RecentProjectsStore>,
     recent: RecentProjects,
     recent_unavailable: BTreeSet<PathBuf>,
@@ -71,7 +116,6 @@ pub struct Workbench {
     welcome_search: Entity<InputState>,
     _welcome_search_subscription: Subscription,
     recent_menu: Option<PathBuf>,
-    pending_window_size: Option<(f32, f32)>,
     project: Option<ProjectView>,
     tabs: PreviewTabs,
     preview: PreviewView,
@@ -253,7 +297,19 @@ impl Render for RuleDrag {
 }
 
 impl Workbench {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// Launcher window. It owns no project and opens one in a new workbench window.
+    pub fn welcome(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new(WorkbenchMode::Welcome, window, cx)
+    }
+
+    /// Workbench window created from a fully loaded project, so the window appears ready.
+    pub fn for_project(loaded: LoadedProject, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut workbench = Self::new(WorkbenchMode::Workbench, window, cx);
+        workbench.adopt_project(loaded, cx);
+        workbench
+    }
+
+    fn new(mode: WorkbenchMode, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索设置"));
         let search_subscription = cx.subscribe(&settings_search, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -305,8 +361,10 @@ impl Workbench {
                 }
             });
 
+        let window_handle = window.window_handle();
         let mut workbench = Self {
-            view: WorkbenchView::Welcome,
+            mode,
+            window_handle,
             recent_store,
             recent: RecentProjects::default(),
             recent_unavailable: BTreeSet::new(),
@@ -315,7 +373,6 @@ impl Workbench {
             welcome_search,
             _welcome_search_subscription: welcome_search_subscription,
             recent_menu: None,
-            pending_window_size: None,
             project: None,
             tabs: PreviewTabs::default(),
             preview: PreviewView::Empty,
@@ -374,7 +431,9 @@ impl Workbench {
                 })
                 .detach();
         }
-        workbench.load_recent_projects(cx);
+        if mode == WorkbenchMode::Welcome {
+            workbench.load_recent_projects(cx);
+        }
         workbench
     }
 
@@ -483,21 +542,42 @@ impl Workbench {
         self.watch_task = None;
     }
 
-    /// Leaves the workbench for the welcome screen, releasing the project and its watcher.
+    /// Leaves the workbench for the welcome screen: a new launcher window replaces this one, so
+    /// both windows can open at their own size and centred on the display.
     fn close_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.project.is_none() {
             return;
         }
+        // Stop the watcher and drop the project before this window goes away.
         self.release_project();
-        self.view = WorkbenchView::Welcome;
-        self.recent_menu = None;
-        self.pending_window_size = Some(WELCOME_WINDOW_SIZE);
-        self.status = "准备就绪 · 请选择项目目录".to_owned();
-        self.welcome_search.update(cx, |input, cx| {
-            input.set_value("", window, cx);
+        let replace = window.window_handle();
+        let options = welcome_window_options(cx);
+        Self::swap_window(cx, replace, options, |window, cx| {
+            cx.new(|cx| Workbench::welcome(window, cx))
         });
-        self.refresh_recent_availability(cx);
-        cx.notify();
+    }
+
+    /// Opens the replacement window first and only then closes this one, so the application
+    /// never drops to zero windows and never leaves the user without feedback on failure.
+    fn swap_window(
+        cx: &mut Context<Self>,
+        replace: AnyWindowHandle,
+        options: WindowOptions,
+        build: impl FnOnce(&mut Window, &mut App) -> Entity<Workbench> + 'static,
+    ) {
+        let task = gpui_kit::open_window(options, cx, build);
+        cx.spawn(async move |this, cx| match task.await {
+            Ok(_) => {
+                let _ = replace.update(cx, |_, window, _| window.remove_window());
+            }
+            Err(error) => {
+                let _ = this.update(cx, |workbench, cx| {
+                    workbench.status = format!("无法打开新窗口：{error}");
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn load_recent_projects(&mut self, cx: &mut Context<Self>) {
@@ -622,22 +702,25 @@ impl Workbench {
         cx.notify();
     }
 
+    /// Loads a project off the UI thread. The launcher hands the result to a new workbench
+    /// window; an open workbench replaces its own project in place.
     fn begin_open_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        self.release_project();
+        self.generation += 1;
         let generation = self.generation;
         self.status = format!("正在打开 {}…", path.display());
+        self.recent_menu = None;
         let global_rules = self.settings.global_rules.clone();
         let picked = path.clone();
         let task = cx.background_executor().spawn(async move {
             let normalized = NormalizedPath::canonicalize_directory(&picked)
                 .map_err(|error| error.to_string())?;
-            let project_settings_store = ProjectSettingsStore::for_project(normalized.as_path());
-            let project_settings = project_settings_store
+            let settings_store = ProjectSettingsStore::for_project(normalized.as_path());
+            let settings = settings_store
                 .load()
                 .map_err(|error| error.to_string())?
                 .settings;
             let project = Arc::new(
-                Project::with_rules(&picked, global_rules, project_settings.rules.clone())
+                Project::with_rules(&picked, global_rules, settings.rules.clone())
                     .map_err(|error| error.to_string())?,
             );
             let root = project.root().as_path().to_path_buf();
@@ -645,7 +728,7 @@ impl Workbench {
             // Start watching before the first snapshot so changes made during the initial read
             // are either observed here or queued for the consumer.
             let watcher = WorkspaceWatcher::start(&root).map_err(|error| error.to_string())?;
-            let mut children = project
+            let mut root_children = project
                 .read_root_children()
                 .map_err(|error| error.to_string())?;
             if watcher
@@ -654,19 +737,19 @@ impl Workbench {
                 .flatten()
                 .is_some_and(|batch| !batch.is_empty())
             {
-                children = project
+                root_children = project
                     .read_root_children()
                     .map_err(|error| error.to_string())?;
             }
-            Ok::<_, String>((
+            Ok::<_, String>(LoadedProject {
                 project,
                 root,
                 branch,
-                children,
+                root_children,
                 watcher,
-                project_settings_store,
-                project_settings,
-            ))
+                settings_store,
+                settings,
+            })
         });
 
         cx.spawn(async move |this, cx| {
@@ -676,56 +759,60 @@ impl Workbench {
                     return;
                 }
                 match result {
-                    Ok((
-                        project,
-                        root,
-                        branch,
-                        root_children,
-                        watcher,
-                        project_settings_store,
-                        project_settings,
-                    )) => {
-                        let name = path
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| display_path(&path));
-                        let mut children = HashMap::new();
-                        children.insert(root.clone(), root_children);
-                        let mut expanded = BTreeSet::new();
-                        expanded.insert(root.clone());
-                        workbench.project_settings_store = Some(project_settings_store);
-                        workbench.project_settings = project_settings;
-                        let opened_root = root.clone();
-                        workbench.project = Some(ProjectView {
-                            project,
-                            root,
-                            name,
-                            branch,
-                            children,
-                            expanded,
-                            loading: BTreeSet::new(),
-                            errors: HashMap::new(),
-                            requests: HashMap::new(),
+                    Ok(loaded) if workbench.mode == WorkbenchMode::Welcome => {
+                        let replace = workbench.window_handle;
+                        let options = project_window_options(cx);
+                        Self::swap_window(cx, replace, options, move |window, cx| {
+                            cx.new(move |cx| Workbench::for_project(loaded, window, cx))
                         });
-                        workbench.view = WorkbenchView::Project;
-                        workbench.pending_window_size = Some(WORKBENCH_WINDOW_SIZE);
-                        workbench.record_recent_project(opened_root, cx);
-                        workbench.status = "项目目录已打开 · 文件树按需加载".to_owned();
-                        workbench.start_watching(watcher, cx);
                     }
+                    Ok(loaded) => workbench.adopt_project(loaded, cx),
                     Err(error) => {
                         workbench.status = format!("打开项目失败：{error}");
-                        // The previous project is already released, so stay on the welcome
-                        // screen and show the reason next to the list.
-                        if workbench.project.is_none() {
-                            workbench.view = WorkbenchView::Welcome;
-                        }
+                        cx.notify();
                     }
                 }
-                cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Installs a loaded project into this window, replacing any project already open here.
+    fn adopt_project(&mut self, loaded: LoadedProject, cx: &mut Context<Self>) {
+        self.release_project();
+        let LoadedProject {
+            project,
+            root,
+            branch,
+            root_children,
+            watcher,
+            settings_store,
+            settings,
+        } = loaded;
+        let name = root
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| display_path(&root));
+        let mut children = HashMap::new();
+        children.insert(root.clone(), root_children);
+        let mut expanded = BTreeSet::new();
+        expanded.insert(root.clone());
+        self.project_settings_store = Some(settings_store);
+        self.project_settings = settings;
+        self.project = Some(ProjectView {
+            project,
+            root: root.clone(),
+            name,
+            branch,
+            children,
+            expanded,
+            loading: BTreeSet::new(),
+            errors: HashMap::new(),
+            requests: HashMap::new(),
+        });
+        self.status = "项目目录已打开 · 文件树按需加载".to_owned();
+        self.start_watching(watcher, cx);
+        self.record_recent_project(root, cx);
     }
 
     fn start_watching(&mut self, watcher: WorkspaceWatcher, cx: &mut Context<Self>) {
@@ -3122,14 +3209,7 @@ impl Workbench {
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Resizing needs the window, which is only in hand while rendering.
-        if let Some((width, height)) = self.pending_window_size.take() {
-            let target = clamp_window_size(width, height, window.bounds(), cx);
-            if window.bounds().size != target {
-                window.resize(target);
-            }
-        }
-        if self.view == WorkbenchView::Welcome {
+        if self.mode == WorkbenchMode::Welcome {
             return div()
                 .flex()
                 .flex_col()
@@ -3784,23 +3864,6 @@ fn welcome_nav_item(
                     .child(tag),
             )
         })
-}
-
-/// Keeps a preset window size inside the visible area, measured from the window's own
-/// origin: resizing does not move the window, so growing past the edge would push it off
-/// screen.
-fn clamp_window_size(width: f32, height: f32, bounds: Bounds<Pixels>, cx: &App) -> Size<Pixels> {
-    let preferred = size(px(width), px(height));
-    let Some(display) = cx.primary_display() else {
-        return preferred;
-    };
-    let visible = display.visible_bounds();
-    let max_width = visible.origin.x + visible.size.width - bounds.origin.x;
-    let max_height = visible.origin.y + visible.size.height - bounds.origin.y;
-    size(
-        px(width).min(max_width).max(px(1.)),
-        px(height).min(max_height).max(px(1.)),
-    )
 }
 
 /// Two-character badge for a project tile: initials of separated words, otherwise the first runes.
