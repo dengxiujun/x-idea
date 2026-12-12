@@ -1,5 +1,7 @@
 # 设置功能正式开发计划
 
+> 已归档：本文件记录设置功能阶段 A–G 的执行过程，仅供追溯，不再维护。现行契约见 [`crates/workspace/SPEC.md`](../../../crates/workspace/SPEC.md) 与 [`architecture.md`](../../../architecture.md)；已批准的设计基准仍保存在 [`docs/design/settings-redesign-v1.html`](../../../docs/design/settings-redesign-v1.html) 与 [`docs/design/settings-redesign-dark-v1.html`](../../../docs/design/settings-redesign-dark-v1.html)。
+>
 > 状态：已完成（阶段 A–G）
 >
 > 本计划取代此前按“原型模块”划分的后续计划。开发必须逐项对照已批准设计稿和项目 spec，不以现有半成品界面作为产品基准。
@@ -10,7 +12,7 @@
 
 1. `architecture.md`：系统边界优先；尤其是 UI 不做阻塞 I/O、Git 服务独占 Git 元数据写入。
 2. `crates/workspace/SPEC.md`：配置持久化、文件可见性、glob 语法、优先级和工作区边界。
-3. [浅色设置设计稿](settings-redesign-v1.html) 与 [深色设置设计稿](settings-redesign-dark-v1.html)：窗口布局、导航、控件、状态与视觉表现。
+3. [浅色设置设计稿](../../../docs/design/settings-redesign-v1.html) 与 [深色设置设计稿](../../../docs/design/settings-redesign-dark-v1.html)：窗口布局、导航、控件、状态与视觉表现。
 4. `.thinkrail/context/TASK-redesign-settings.md`：已确认的产品交互背景；仅作为会话设计记录，不覆盖 durable spec。
 
 发生冲突时，不允许自行选择方便实现的版本。先修正规范或设计稿，再改代码。

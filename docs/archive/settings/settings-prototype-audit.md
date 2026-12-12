@@ -1,8 +1,10 @@
 # 设置功能半成品审计
 
+> 已归档：本文件是阶段 A 的历史审计记录，仅供追溯。现行契约见 [`crates/workspace/SPEC.md`](../../../crates/workspace/SPEC.md)。
+>
 > 审计基线：`a1f2955 Implement the settings prototype`
 >
-> 审计依据：`architecture.md`、`crates/workspace/SPEC.md`、深浅设置设计稿和 `docs/design/settings-development-plan.md`。
+> 审计依据：`architecture.md`、`crates/workspace/SPEC.md`、深浅设置设计稿和 [`settings-development-plan.md`](settings-development-plan.md)。
 
 ## 结论
 
