@@ -16,7 +16,7 @@ fn main() {
         .run(|cx| {
             gpui_kit::init(cx);
             menus::register_handlers(cx);
-            menus::install(cx, false);
+            menus::install(cx, menus::MenuScope::Welcome);
             gpui_kit::open_window(workbench::welcome_window_options(cx), cx, |window, cx| {
                 cx.new(|cx| Workbench::welcome(window, cx))
             })

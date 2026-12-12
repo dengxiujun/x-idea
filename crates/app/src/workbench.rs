@@ -364,7 +364,7 @@ impl Workbench {
 
         // The menu bar is application-wide but describes the active window.
         let activation_subscription = cx.observe_window_activation(window, |workbench, _, cx| {
-            crate::menus::install(cx, workbench.project.is_some());
+            crate::menus::install(cx, workbench.menu_scope());
         });
         let window_handle = window.window_handle();
         let mut workbench = Self {
@@ -441,6 +441,13 @@ impl Workbench {
             workbench.load_recent_projects(cx);
         }
         workbench
+    }
+
+    fn menu_scope(&self) -> crate::menus::MenuScope {
+        match self.mode {
+            WorkbenchMode::Welcome => crate::menus::MenuScope::Welcome,
+            WorkbenchMode::Workbench => crate::menus::MenuScope::Workbench,
+        }
     }
 
     fn theme(&self) -> WorkbenchTheme {

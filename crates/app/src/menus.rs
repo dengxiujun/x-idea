@@ -15,10 +15,17 @@ actions!(
 
 use crate::workbench::{MenuCommand, Workbench};
 
-/// Installs the menu bar and its key equivalents. `has_project` decides whether the commands
-/// that need an open project are enabled, so the caller reinstalls when the active window
-/// changes between the launcher and the workbench.
-pub fn install(cx: &mut App, has_project: bool) {
+/// Which window the menu bar currently describes. The launcher keeps a minimal menu (the
+/// application menu, File and Help); the workbench exposes the full command set.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MenuScope {
+    Welcome,
+    Workbench,
+}
+
+/// Installs the menu bar and its key equivalents. The menu is application-wide, so it is
+/// reinstalled whenever the active window switches between the launcher and the workbench.
+pub fn install(cx: &mut App, scope: MenuScope) {
     #[cfg(target_os = "macos")]
     {
         cx.bind_keys([
@@ -29,11 +36,11 @@ pub fn install(cx: &mut App, has_project: bool) {
             KeyBinding::new("cmd-,", OpenSettings, None),
             KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
         ]);
-        cx.set_menus(menus(has_project));
+        cx.set_menus(menus(scope));
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (cx, has_project);
+        let _ = (cx, scope);
     }
 }
 
@@ -66,20 +73,29 @@ pub fn register_handlers(cx: &mut App) {
 }
 
 #[cfg(target_os = "macos")]
-fn menus(has_project: bool) -> [Menu; 10] {
-    [
-        Menu::new("X IDEA").items([
-            MenuItem::action("设置…", OpenSettings),
-            MenuItem::separator(),
-            MenuItem::os_submenu("服务", SystemMenuType::Services),
-            MenuItem::separator(),
-            MenuItem::action("隐藏 X IDEA", HideApp),
-            MenuItem::action("退出 X IDEA", QuitApp),
-        ]),
-        Menu::new("文件").items([
-            MenuItem::action("打开项目…", OpenProject),
-            MenuItem::action("关闭项目", CloseProject).disabled(!has_project),
-        ]),
+fn menus(scope: MenuScope) -> Vec<Menu> {
+    let app_menu = Menu::new("X IDEA").items([
+        MenuItem::action("设置…", OpenSettings),
+        MenuItem::separator(),
+        MenuItem::os_submenu("服务", SystemMenuType::Services),
+        MenuItem::separator(),
+        MenuItem::action("隐藏 X IDEA", HideApp),
+        MenuItem::action("退出 X IDEA", QuitApp),
+    ]);
+    let file_menu = Menu::new("文件").items([
+        MenuItem::action("打开项目…", OpenProject),
+        MenuItem::action("关闭项目", CloseProject).disabled(scope == MenuScope::Welcome),
+    ]);
+    let help_menu = Menu::new("帮助").items([placeholder("尚未提供")]);
+
+    if scope == MenuScope::Welcome {
+        // The launcher only opens projects, so it exposes no editing or view commands.
+        return vec![app_menu, file_menu, help_menu];
+    }
+
+    vec![
+        app_menu,
+        file_menu,
         Menu::new("编辑").items([
             placeholder("撤销"),
             placeholder("重做"),
