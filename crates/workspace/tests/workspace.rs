@@ -2,8 +2,8 @@ use std::fs;
 use tempfile::tempdir;
 use x_idea_workspace::{
     FilterRule, MAX_PREVIEW_BYTES, NodeKind, NormalizedPath, PreviewContent,
-    PreviewUnavailableReason, Project, ProjectError, RecoveryReason, RelativeDirectoryPath,
-    RuleAction, SettingsStore, ThemePreference, WorkspaceSettings, load_preview,
+    PreviewUnavailableReason, Project, ProjectError, RecoveryReason, RuleAction, RulePattern,
+    SettingsStore, ThemePreference, WorkspaceSettings, load_preview,
 };
 
 #[test]
@@ -78,44 +78,156 @@ fn filter_precedence_can_explicitly_show_gitignored_and_builtin_directories() {
 fn glob_rules_are_root_anchored_ordered_and_project_scoped() {
     let temp = tempdir().unwrap();
     fs::create_dir_all(temp.path().join("build/reports")).unwrap();
+    fs::create_dir_all(temp.path().join("src/main")).unwrap();
     fs::write(temp.path().join("build/reports/a.log"), "a").unwrap();
+    fs::write(temp.path().join("build/reports/a.html"), "h").unwrap();
     fs::write(temp.path().join("root.log"), "root").unwrap();
+    fs::write(temp.path().join("src/main/x.log"), "x").unwrap();
     fs::create_dir(temp.path().join(".x-idea")).unwrap();
+    fs::create_dir(temp.path().join(".git")).unwrap();
+
+    let root_only = Project::with_rules(
+        temp.path(),
+        vec![FilterRule::new("*.log", RuleAction::Hide).unwrap()],
+        Vec::new(),
+    )
+    .unwrap();
+    let root_names = names(root_only.read_root_children().unwrap());
+    assert!(
+        !root_names.contains(&"root.log".to_owned()),
+        "{root_names:?}"
+    );
+    assert!(!root_names.contains(&".x-idea".to_owned()));
+    assert!(!root_names.contains(&".git".to_owned()));
+    let src = root_only
+        .read_root_children()
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.name == "src")
+        .unwrap();
+    let main = root_only
+        .read_children(src.path)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert!(names(root_only.read_children(main.path).unwrap()).contains(&"x.log".to_owned()));
+
+    let recursive = Project::with_rules(
+        temp.path(),
+        vec![FilterRule::new("**/*.log", RuleAction::Hide).unwrap()],
+        Vec::new(),
+    )
+    .unwrap();
+    assert!(!names(recursive.read_root_children().unwrap()).contains(&"root.log".to_owned()));
+    let src = recursive
+        .read_root_children()
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.name == "src")
+        .unwrap();
+    let main = recursive
+        .read_children(src.path)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert!(!names(recursive.read_children(main.path).unwrap()).contains(&"x.log".to_owned()));
 
     let global = vec![
         FilterRule::new("**/*.log", RuleAction::Hide).unwrap(),
         FilterRule::new("build/reports/*.log", RuleAction::Show).unwrap(),
     ];
-    let project = Project::with_rules(temp.path(), global, Vec::new()).unwrap();
-    assert!(names(project.read_root_children().unwrap()).contains(&"root.log".to_owned()));
-    let build = project
+    let ordered = Project::with_rules(temp.path(), global.clone(), Vec::new()).unwrap();
+    assert!(!names(ordered.read_root_children().unwrap()).contains(&"root.log".to_owned()));
+    let build = ordered
         .read_root_children()
         .unwrap()
         .into_iter()
         .find(|entry| entry.name == "build")
-        .unwrap();
-    let reports = project
+        .expect("later show rule exposes the hidden build ancestor");
+    let reports = ordered
         .read_children(build.path)
         .unwrap()
         .into_iter()
         .next()
         .unwrap();
-    assert!(names(project.read_children(reports.path).unwrap()).contains(&"a.log".to_owned()));
-    assert!(!names(project.read_root_children().unwrap()).contains(&".x-idea".to_owned()));
-    assert!(RelativeDirectoryPath::parse("foo**bar").is_err());
+    assert!(names(ordered.read_children(reports.path).unwrap()).contains(&"a.log".to_owned()));
+
+    let project_hide = vec![FilterRule::new("*.log", RuleAction::Hide).unwrap()];
+    let global_show = vec![FilterRule::new("*.log", RuleAction::Show).unwrap()];
+    let overridden = Project::with_rules(temp.path(), global_show, project_hide).unwrap();
+    assert!(!names(overridden.read_root_children().unwrap()).contains(&"root.log".to_owned()));
+
+    let hide_all = Project::with_rules(
+        temp.path(),
+        vec![FilterRule::new("**", RuleAction::Show).unwrap()],
+        Vec::new(),
+    )
+    .unwrap();
+    let protected = names(hide_all.read_root_children().unwrap());
+    assert!(!protected.contains(&".git".to_owned()));
+    assert!(!protected.contains(&".x-idea".to_owned()));
+
+    let case_sensitive = Project::with_rules(
+        temp.path(),
+        vec![FilterRule::new("*.LOG", RuleAction::Hide).unwrap()],
+        Vec::new(),
+    )
+    .unwrap();
+    assert!(
+        names(case_sensitive.read_root_children().unwrap()).contains(&"root.log".to_owned()),
+        "patterns are case-sensitive on every platform"
+    );
+}
+
+#[test]
+fn exposing_a_descendant_only_reveals_literal_ancestors() {
+    let temp = tempdir().unwrap();
+    fs::create_dir_all(temp.path().join("build/reports")).unwrap();
+    fs::write(temp.path().join("build/reports/a.html"), "h").unwrap();
+    fs::create_dir_all(temp.path().join("target/out")).unwrap();
+    fs::write(temp.path().join("target/out/b.html"), "b").unwrap();
+
+    let global = vec![
+        FilterRule::new("build", RuleAction::Hide).unwrap(),
+        FilterRule::new("build/reports/a.html", RuleAction::Show).unwrap(),
+    ];
+    let exposed = Project::with_rules(temp.path(), global, Vec::new()).unwrap();
+    let root_names = names(exposed.read_root_children().unwrap());
+    assert!(root_names.contains(&"build".to_owned()), "{root_names:?}");
+    assert!(!root_names.contains(&"target".to_owned()), "{root_names:?}");
+
+    let global = vec![FilterRule::new("build/reports/a.html", RuleAction::Show).unwrap()];
+    let project = vec![FilterRule::new("build", RuleAction::Hide).unwrap()];
+    let outranked = Project::with_rules(temp.path(), global, project).unwrap();
+    assert!(!names(outranked.read_root_children().unwrap()).contains(&"build".to_owned()));
+
+    let generic = Project::with_rules(
+        temp.path(),
+        vec![FilterRule::new("**/*.html", RuleAction::Show).unwrap()],
+        Vec::new(),
+    )
+    .unwrap();
+    let root_names = names(generic.read_root_children().unwrap());
+    assert!(!root_names.contains(&"target".to_owned()), "{root_names:?}");
 }
 
 #[test]
 fn filter_paths_and_directory_reads_reject_escape_attempts() {
-    assert!(RelativeDirectoryPath::parse("").is_err());
-    assert!(RelativeDirectoryPath::parse("../outside").is_err());
-    assert!(RelativeDirectoryPath::parse("safe/../../outside").is_err());
-    assert!(RelativeDirectoryPath::parse("/absolute").is_err());
-    assert!(RelativeDirectoryPath::parse(r"C:\absolute").is_err());
+    assert!(RulePattern::parse("").is_err());
+    assert!(RulePattern::parse("../outside").is_err());
+    assert!(RulePattern::parse("safe/../../outside").is_err());
+    assert!(RulePattern::parse("/absolute").is_err());
+    assert!(RulePattern::parse(r"C:\absolute").is_err());
+    assert!(RulePattern::parse(r"build\reports").is_err());
+    assert!(RulePattern::parse("foo**bar").is_err());
+    assert!(RulePattern::parse("!negated").is_err());
+    assert!(RulePattern::parse("{a,b}").is_err());
+    assert!(RulePattern::parse("a/[!b]").is_err());
+    assert!(RulePattern::parse("a/[unclosed").is_err());
     assert_eq!(
-        RelativeDirectoryPath::parse("./safe//nested")
-            .unwrap()
-            .as_str(),
+        RulePattern::parse("./safe//nested").unwrap().as_str(),
         "safe/nested"
     );
 

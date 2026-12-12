@@ -145,7 +145,9 @@ impl Project {
                 .strip_prefix(self.root.as_path())
                 .map_err(|_| ProjectError::OutsideRoot(path.clone()))?
                 .to_path_buf();
-            if !filters.is_visible(&relative_path, kind == NodeKind::Directory) {
+            let filtered = !filters.is_visible(&relative_path, kind == NodeKind::Directory)
+                && !(kind == NodeKind::Directory && filters.exposes_descendant(&relative_path));
+            if filtered {
                 continue;
             }
             children.push(DirectoryEntry {

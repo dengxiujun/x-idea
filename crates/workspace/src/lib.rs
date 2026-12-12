@@ -12,7 +12,7 @@ mod watcher;
 
 pub use filter::{
     DEFAULT_HIDDEN_DIRECTORIES, FilterDecision, FilterEngine, FilterRule, FilterRuleError,
-    FilterSource, RelativeDirectoryPath, RuleAction, Visibility,
+    FilterSource, RuleAction, RulePattern, Visibility,
 };
 pub use path::{NormalizedPath, PathError};
 pub use preview::{
