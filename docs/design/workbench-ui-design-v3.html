@@ -1,0 +1,750 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>X IDEA 界面设计稿 v3 · 深浅双主题</title>
+<style>
+  /* ===== 主题 tokens：同名变量，两套取值 ===== */
+  .t-light{
+    --bg-win:#f7f8fa; --bg-editor:#ffffff; --bg-raise:#ebecf0; --hover:#e9ebf0;
+    --border:#e2e5ea; --border-strong:#d3d6dc; --border-soft:#eceef2;
+    --text:#1e1f22; --text-dim:#3c3f45; --muted:#6c707e; --muted-2:#9aa0ad; --disabled:#a8adbd;
+    --sel:#dbe5f7; --sel-line:#a8c3f0; --accent:#3574f0; --accent-soft:#e8f0fe;
+    --curline:#f6f7f9; --scroll:#c9ced6;
+    --ok:#55a76a; --warn:#c9893b; --err:#d1453b;
+    --c-kw:#0033b3; --c-ty:#00507a; --c-fn:#00627a; --c-str:#067d17; --c-cm:#8c8c8c;
+    --c-an:#9e880d; --c-nu:#1750eb; --c-pu:#7a7a7a;
+    --ic-java:#e76f00; --ic-rust:#b75c2a; --ic-maven:#a353c8; --ic-xml:#4f9e4a; --ic-json:#b08a1f;
+    --ic-md:#4e7fbf; --ic-yaml:#8a5fc0; --ic-html:#dd5c66; --ic-css:#3b82c4; --ic-plain:#8b909c;
+    --ic-folder:#8fa4b8; --ic-folder-fill:#c3d0dd; --ic-folder-open-fill:#dbe4ed;
+    --ic-file-fill:#f1f2f5; --ic-file-stroke:#b0b5c0; --ic-line:#d5dae1;
+    --shadow:#0000001f;
+  }
+  .t-dark{
+    --bg-win:#2b2d30; --bg-editor:#1e1f22; --bg-raise:#313338; --hover:#393b40;
+    --border:#393b40; --border-strong:#43454a; --border-soft:#303236;
+    --text:#dfe1e5; --text-dim:#bcbec4; --muted:#8c8f96; --muted-2:#6f727a; --disabled:#5c5f66;
+    --sel:#2e436e; --sel-line:#4a6fa5; --accent:#3574f0; --accent-soft:#25324a;
+    --curline:#26282b; --scroll:#4e5157;
+    --ok:#62b543; --warn:#d6a53b; --err:#c75450;
+    --c-kw:#cf8e6d; --c-ty:#b5cea8; --c-fn:#56a8f5; --c-str:#6aab73; --c-cm:#7a7e85;
+    --c-an:#b3ae60; --c-nu:#2aacb8; --c-pu:#a9b7c6;
+    --ic-java:#e8a33d; --ic-rust:#d97f4b; --ic-maven:#c07fd8; --ic-xml:#6ea74f; --ic-json:#c0b561;
+    --ic-md:#6b9bd1; --ic-yaml:#a97fd1; --ic-html:#e06c75; --ic-css:#56a8f5; --ic-plain:#8c8f96;
+    --ic-folder:#6f7681; --ic-folder-fill:#454a52; --ic-folder-open-fill:#4e545d;
+    --ic-file-fill:#3a3d42; --ic-file-stroke:#6f7681; --ic-line:#3f4249;
+    --shadow:#00000066;
+  }
+
+  *{box-sizing:border-box}
+  body{margin:0;padding:40px 32px 80px;background:#e9ecf0;color:#1e1f22;
+       font-family:"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;font-size:13px;line-height:1.55}
+  .doc{max-width:1460px;margin:0 auto}
+  h1{font-size:22px;margin:0 0 6px}
+  h2{font-size:15px;margin:0}
+  .sub{color:#6c707e;margin:0 0 22px;max-width:1000px}
+  section{margin:0 0 40px}
+  .sec-head{display:flex;align-items:baseline;gap:12px;border-bottom:1px solid #d6dae0;padding-bottom:8px;margin-bottom:16px}
+  .sec-head .no{font-family:"JetBrains Mono",Consolas,monospace;color:#3574f0;font-size:12px}
+  .sec-head .hint{color:#9aa0ad;font-size:12px;margin-left:auto}
+  code{font-family:"JetBrains Mono",Consolas,monospace;font-size:11.5px;color:#8a5fc0;background:#f1f2f5;
+       padding:1px 5px;border-radius:4px}
+  .cap{color:#6c707e;font-size:12px;margin:8px 2px 0}
+
+  /* ===== 通用窗口组件（只引用变量） ===== */
+  .win{display:flex;flex-direction:column;background:var(--bg-win);border:1px solid var(--border-strong);
+       border-radius:8px;overflow:hidden;position:relative;color:var(--text);box-shadow:0 12px 32px var(--shadow)}
+  .win.main{height:800px;width:100%}
+  .top{display:flex;align-items:center;height:40px;padding:0 0 0 4px;background:var(--bg-win);
+       border-bottom:1px solid var(--border);gap:2px}
+  .ib{width:30px;height:28px;display:flex;align-items:center;justify-content:center;border-radius:4px;color:var(--muted)}
+  .ib.hover{background:var(--hover);color:var(--text)}
+  .ib.off{color:var(--disabled)}
+  .pill{display:flex;align-items:center;gap:7px;height:28px;padding:0 8px;border-radius:4px;color:var(--text-dim);font-size:12.5px}
+  .pill.hover{background:var(--hover)}
+  .pill.off{color:var(--disabled)}
+  .pill .cv{color:var(--muted-2);font-size:9px}
+  .pill .path{color:var(--muted-2);font-size:11.5px}
+  .vsep{width:1px;height:18px;background:var(--border-strong);margin:0 6px}
+  .grow{flex:1}
+  .runwidget{display:flex;align-items:center;gap:2px}
+  .runwidget .name{display:flex;align-items:center;gap:6px;height:28px;padding:0 8px;border-radius:4px;
+                   color:var(--disabled);font-size:12.5px;white-space:nowrap;max-width:230px;overflow:hidden}
+  .runbtn{width:28px;height:28px;display:flex;align-items:center;justify-content:center;border-radius:4px}
+  .winb{width:46px;height:40px;display:flex;align-items:center;justify-content:center;color:var(--text-dim);font-size:12px}
+  .winb:hover{background:var(--hover)}
+  .winb.close:hover{background:#e81123;color:#fff}
+
+  .body{flex:1;display:flex;min-height:0}
+  .stripe{width:44px;flex:0 0 44px;background:var(--bg-win);border-right:1px solid var(--border);
+          display:flex;flex-direction:column;align-items:center;gap:2px;padding:6px 0}
+  .stripe.right{border-right:0;border-left:1px solid var(--border)}
+  .sb{width:32px;height:32px;display:flex;align-items:center;justify-content:center;border-radius:6px;color:var(--muted)}
+  .sb.on{background:var(--hover);color:var(--text);box-shadow:inset 2px 0 0 var(--accent)}
+
+  .panel{background:var(--bg-win);display:flex;flex-direction:column;min-width:0}
+  .panel.tree{width:300px;flex:0 0 300px;border-right:1px solid var(--border)}
+  .tw-head{display:flex;align-items:center;gap:6px;height:36px;padding:0 6px 0 10px}
+  .tw-head .t{font-weight:600;font-size:12.5px;color:var(--text)}
+  .tw-head .cv{color:var(--muted);font-size:9px}
+  .hbtn{width:26px;height:24px;display:flex;align-items:center;justify-content:center;border-radius:4px;color:var(--muted)}
+  .hbtn.hover{background:var(--hover);color:var(--text)}
+  .tw-body{flex:1;overflow:auto;padding:2px 0 10px;font-size:12.5px;background:var(--bg-win)}
+  .node{display:flex;align-items:center;gap:6px;height:24px;padding-right:8px;position:relative;color:var(--text)}
+  .node .tw{width:12px;flex:0 0 12px;text-align:center;color:var(--muted-2);font-size:9px}
+  .node .ic{width:16px;flex:0 0 16px;display:flex;align-items:center;justify-content:center}
+  .node .nm{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .node .nm.b{font-weight:600}
+  .node .sub{color:var(--muted-2);font-size:11.5px}
+  .node .tag{margin-left:auto;font-size:10px;color:var(--muted);background:var(--bg-raise);border-radius:8px;padding:0 6px}
+  .node.hover{background:var(--hover)}
+  .node.sel{background:var(--sel);box-shadow:inset 0 0 0 1px var(--sel-line)}
+  .guide{position:absolute;top:0;bottom:0;width:1px;background:var(--ic-line)}
+
+  .split{width:5px;flex:0 0 5px;position:relative;cursor:col-resize;background:var(--bg-editor)}
+  .split::before{content:"";position:absolute;inset:0 2px;background:var(--border)}
+  .split.hot::before{background:var(--accent)}
+  .split .grip{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:3px;height:28px;
+               border-radius:2px;background:var(--scroll)}
+  .split.hot .grip{background:var(--accent)}
+
+  .editor{flex:1;min-width:0;display:flex;flex-direction:column;background:var(--bg-editor)}
+  .tabs{display:flex;align-items:stretch;height:36px;background:var(--bg-win);border-bottom:1px solid var(--border)}
+  .tab{display:flex;align-items:center;gap:7px;padding:0 10px 0 12px;color:var(--muted);font-size:12.5px;border-right:1px solid var(--border-soft)}
+  .tab.active{background:var(--bg-editor);color:var(--text);box-shadow:inset 0 2px 0 var(--accent)}
+  .tab .x{color:var(--muted-2);font-size:10px}
+  .tab.active .x{color:var(--muted)}
+  .code{flex:1;display:flex;min-height:0;font-family:"JetBrains Mono","Cascadia Mono",Consolas,monospace;
+        font-size:12.5px;line-height:20px;background:var(--bg-editor);position:relative}
+  .curline{position:absolute;left:0;right:0;height:20px;background:var(--curline)}
+  .gutter{width:48px;flex:0 0 48px;color:var(--muted-2);text-align:right;padding:10px 10px 0 0;font-size:11.5px;
+          user-select:none;position:relative}
+  .gutter div{height:20px}
+  .gutter .cur{color:var(--text)}
+  .src{flex:1;padding:10px 16px;white-space:pre;overflow:auto;color:var(--text-dim);position:relative}
+  .kw{color:var(--c-kw)}.ty{color:var(--c-ty)}.fn{color:var(--c-fn)}.str{color:var(--c-str)}
+  .cm{color:var(--c-cm)}.an{color:var(--c-an)}.nu{color:var(--c-nu)}.pu{color:var(--c-pu)}
+  .caret{display:inline-block;width:1.5px;height:15px;background:var(--text);vertical-align:-3px}
+
+  .statusbar{display:flex;align-items:center;gap:12px;height:26px;padding:0 10px;background:var(--bg-win);
+             border-top:1px solid var(--border);color:var(--muted);font-size:11.5px}
+  .statusbar .slot{min-width:52px;height:12px}
+  .vsep2{width:1px;height:12px;background:var(--border-strong)}
+
+  .bottom{display:flex;flex-direction:column;background:var(--bg-win);border-top:1px solid var(--border);height:150px}
+  .bh{display:flex;align-items:center;gap:2px;height:34px;padding:0 6px}
+  .bt{padding:5px 10px;border-radius:4px;color:var(--muted);font-size:12px;display:flex;align-items:center;gap:6px}
+  .bt.on{color:var(--text);box-shadow:inset 0 -2px 0 var(--accent)}
+  .bt.off{color:var(--muted-2)}
+  .console{flex:1;padding:6px 14px 10px;font-family:"JetBrains Mono",Consolas,monospace;font-size:12px;
+           line-height:19px;color:var(--text-dim)}
+
+  /* 布局工具 */
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+  .theme-card{border-radius:10px;overflow:hidden;border:1px solid #c9ced6;display:flex;flex-direction:column}
+  .theme-card.t-dark{border-color:#1a1b1e}
+  .theme-label{display:flex;align-items:center;gap:8px;padding:8px 12px;font-size:12px;
+               background:var(--bg-win);color:var(--muted);border-bottom:1px solid var(--border)}
+  .theme-body{background:var(--bg-win);padding:14px;color:var(--text);flex:1}
+  .demo{border:1px solid var(--border);border-radius:8px;overflow:hidden;background:var(--bg-win);margin-bottom:12px}
+  .demo:last-child{margin-bottom:0}
+  .demo-title{padding:6px 10px;font-size:11.5px;color:var(--muted);border-bottom:1px solid var(--border)}
+  .demo-body{padding:10px}
+  .card{background:#fff;border:1px solid #d6dae0;border-radius:10px;padding:16px}
+  table{width:100%;border-collapse:collapse;font-size:12px}
+  th,td{text-align:left;padding:7px 10px;border-bottom:1px solid #e4e7ec;vertical-align:top}
+  th{color:#6c707e;font-weight:600;font-size:11.5px}
+  .sw{display:inline-block;width:14px;height:14px;border-radius:3px;vertical-align:-2px;margin-right:6px;border:1px solid #0001}
+  .icons{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px}
+  .it{display:flex;align-items:center;gap:8px;border:1px solid var(--border);border-radius:8px;padding:7px 9px;background:var(--bg-win)}
+  .it .l{font-size:11.5px;color:var(--text-dim);line-height:1.25}
+  .it .l small{display:block;color:var(--muted-2);font-size:10px}
+  .menubar{display:flex;align-items:center;height:26px;padding:0 6px;background:var(--bg-win);
+           border-bottom:1px solid var(--border);color:var(--text-dim);font-size:12px}
+  .menubar .mi{padding:2px 8px;border-radius:3px}
+  .menubar .mi.on{background:var(--accent-soft);color:var(--accent)}
+  .menubar .mi.off{color:var(--disabled)}
+  .menu-pop{background:var(--bg-win);border:1px solid var(--border-strong);border-radius:6px;
+            box-shadow:0 12px 32px var(--shadow);padding:5px 0;font-size:12px}
+  .menu-pop .it2{padding:4px 14px;color:var(--text-dim);display:flex;align-items:center;gap:10px}
+  .menu-pop .it2.sel{background:var(--accent-soft);color:var(--accent)}
+  .menu-pop .it2.off{color:var(--disabled)}
+  .menu-pop .it2 .k{margin-left:auto;color:var(--muted-2);font-size:11px}
+  .menu-pop .sep2{height:1px;background:var(--border);margin:5px 8px}
+  .empty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;color:var(--muted);height:140px}
+  .empty .t{color:var(--text);font-size:12.5px}
+  .badge{font-size:10px;border-radius:9px;padding:0 7px;border:1px solid var(--border-strong);color:var(--muted)}
+  .diff{border-left:3px solid #d9a13b;background:#fffaf0;padding:12px 14px;border-radius:8px;color:#5a4a2a;font-size:12.5px}
+  .diff b{color:#8a6418}
+  .diff ul{margin:6px 0 0;padding-left:18px}
+  .diff li{margin:3px 0}
+  .decisions{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-bottom:8px}
+  .dec{background:#fff;border:1px solid #d6dae0;border-left:3px solid #3574f0;border-radius:8px;padding:11px 13px}
+  .dec h4{margin:0 0 3px;font-size:12.5px}
+  .dec p{margin:0;color:#6c707e;font-size:12px}
+  .dec b{color:#3574f0}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+  <symbol id="i-hamburger" viewBox="0 0 16 16"><g style="stroke:currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2.6 4.4h10.8M2.6 8h10.8M2.6 11.6h10.8"/></g></symbol>
+  <symbol id="i-app" viewBox="0 0 16 16">
+    <g style="stroke:currentColor" fill="none" stroke-width="1.2"><rect x="2" y="2.8" width="12" height="10.4" rx="1.6"/><path d="M2 5.8h12"/></g>
+    <g style="stroke:currentColor" stroke-width="1.1" stroke-linecap="round" opacity=".65"><path d="M4.4 8.4h3.2M4.4 10.6h5"/></g>
+  </symbol>
+  <symbol id="i-branch" viewBox="0 0 16 16">
+    <g style="stroke:currentColor" fill="none" stroke-width="1.2"><circle cx="4.6" cy="3.6" r="1.5"/><circle cx="4.6" cy="12.2" r="1.5"/><circle cx="11.2" cy="6.6" r="1.5"/><path d="M4.6 5.1v5.6M11.2 8.1c0 1.9-2.2 1.9-4.6 2.2" stroke-linecap="round"/></g>
+  </symbol>
+  <symbol id="i-java" viewBox="0 0 16 16">
+    <g style="stroke:var(--ic-java)" fill="none" stroke-width="1.2" stroke-linecap="round"><path d="M8.7 1.4c1.4 1.7-.8 2.4-.8 3.7 0 .7.4 1.2 1 1.5"/><path d="M6.3 2.1c.9 1.1-.3 1.6-.3 2.4" opacity=".75"/></g>
+    <path d="M3.4 7.4h9.2c0 2.9-2.1 5-4.6 5s-4.6-2.1-4.6-5Z" style="fill:var(--ic-java)"/>
+    <path d="M5.7 11.2h4.6c.2.9-.6 1.8-2.3 1.8s-2.5-.9-2.3-1.8Z" style="fill:var(--ic-java)" opacity=".5"/>
+  </symbol>
+  <symbol id="i-rust" viewBox="0 0 16 16">
+    <g style="stroke:var(--ic-rust)" fill="none" stroke-width="1.3"><circle cx="8" cy="8" r="5.1"/><path d="M8 1.5v1.9M8 12.6v1.9M1.5 8h1.9M12.6 8h1.9" stroke-linecap="round" stroke-width="1.2"/></g>
+    <circle cx="8" cy="8" r="1.7" style="fill:var(--ic-rust)"/>
+  </symbol>
+  <symbol id="i-maven" viewBox="0 0 16 16">
+    <g style="stroke:var(--ic-maven)" fill="none" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M3.2 12.2V5.4l2.6 4.2 2.6-4.2v6.8"/><path d="M11.2 5.4v6.8" opacity=".55"/></g>
+  </symbol>
+  <symbol id="i-xml" viewBox="0 0 16 16"><g style="stroke:var(--ic-xml)" fill="none" stroke-width="1.4" stroke-linecap="round"><path d="M5.4 3.8 2.2 8l3.2 4.2M10.6 3.8 13.8 8l-3.2 4.2"/></g></symbol>
+  <symbol id="i-json" viewBox="0 0 16 16"><g style="stroke:var(--ic-json)" fill="none" stroke-width="1.3" stroke-linecap="round"><path d="M6 2.8c-1.5 0-1.5 2.9-1.5 5.2S4.5 13.2 3 13.2M10 2.8c1.5 0 1.5 2.9 1.5 5.2s0 5.2 1.5 5.2"/></g></symbol>
+  <symbol id="i-md" viewBox="0 0 16 16">
+    <rect x="1.8" y="4" width="12.4" height="8" rx="1.4" fill="none" style="stroke:var(--ic-md)" stroke-width="1.2"/>
+    <g style="stroke:var(--ic-md)" fill="none" stroke-width="1.1" stroke-linecap="round"><path d="M4.2 10V6.6l1.7 2.1 1.7-2.1V10M10.2 6.6V10M10.2 10 8.7 8.5M10.2 10l1.5-1.5"/></g>
+  </symbol>
+  <symbol id="i-yaml" viewBox="0 0 16 16"><g style="stroke:var(--ic-yaml)" fill="none" stroke-width="1.4" stroke-linecap="round"><path d="M4.2 3.6 8 8l3.8-4.4M8 8v4.4"/></g></symbol>
+  <symbol id="i-html" viewBox="0 0 16 16"><g style="stroke:var(--ic-html)" fill="none" stroke-width="1.4" stroke-linecap="round"><path d="M5.6 4.4 2.6 8l3 3.6M10.4 4.4 13.4 8l-3 3.6"/><path d="M9 3.4 7 12.6" stroke-width="1.1" opacity=".75"/></g></symbol>
+  <symbol id="i-css" viewBox="0 0 16 16">
+    <path d="M3.6 3.4h8.8l-.9 9.1-3.5.9-3.5-.9L3.6 3.4Z" fill="none" style="stroke:var(--ic-css)" stroke-width="1.2"/>
+    <g style="stroke:var(--ic-css)" fill="none" stroke-width="1.2" stroke-linecap="round"><path d="M5.7 6.5h4.6M6 9.2h4"/></g>
+  </symbol>
+  <symbol id="i-text" viewBox="0 0 16 16">
+    <path d="M3.8 2.6h6l2.4 2.4v8.4c0 .4-.3.7-.7.7H4.5c-.4 0-.7-.3-.7-.7V3.3c0-.4.3-.7.7-.7Z" style="fill:var(--ic-file-fill);stroke:var(--ic-file-stroke)" stroke-width="1.1"/>
+    <g style="stroke:var(--ic-plain)" stroke-width="1" stroke-linecap="round"><path d="M5.7 7h4.6M5.7 9.3h4.6M5.7 11.6h2.8"/></g>
+  </symbol>
+  <symbol id="i-folder" viewBox="0 0 16 16">
+    <path d="M2.2 4.4c0-.6.4-1 1-1h3l1.2 1.3h5.4c.6 0 1 .4 1 1v6c0 .6-.4 1-1 1H3.2c-.6 0-1-.4-1-1V4.4Z"
+          style="fill:var(--ic-folder-fill);stroke:var(--ic-folder)" stroke-width="1"/>
+  </symbol>
+  <symbol id="i-folder-open" viewBox="0 0 16 16">
+    <path d="M2.2 4.4c0-.6.4-1 1-1h3l1.2 1.3h5.4c.6 0 1 .4 1 1v.9H2.2V4.4Z" style="fill:var(--ic-folder-fill);stroke:var(--ic-folder)" stroke-width="1"/>
+    <path d="M2.2 6.6h12l-1.2 6c-.1.4-.4.6-.8.6H2.9c-.4 0-.7-.3-.7-.7l0-5.9Z" style="fill:var(--ic-folder-open-fill);stroke:var(--ic-folder)" stroke-width="1"/>
+  </symbol>
+  <symbol id="i-link" viewBox="0 0 16 16"><g style="stroke:var(--ic-plain)" fill="none" stroke-width="1.3" stroke-linecap="round"><path d="M6.5 9.5 9.5 6.5M6.1 4.6l1.1-1.1a2.5 2.5 0 0 1 3.5 3.5L9.6 8.1M9.9 11.4l-1.1 1.1A2.5 2.5 0 0 1 5.3 9l1.1-1.1"/></g></symbol>
+  <symbol id="i-git" viewBox="0 0 16 16">
+    <g style="stroke:currentColor" fill="none" stroke-width="1.3"><circle cx="4.6" cy="3.6" r="1.5"/><circle cx="4.6" cy="12.2" r="1.5"/><circle cx="11.2" cy="6.6" r="1.5"/><path d="M4.6 5.1v5.6M11.2 8.1c0 1.9-2.2 1.9-4.6 2.2" stroke-linecap="round"/></g>
+  </symbol>
+  <symbol id="i-project" viewBox="0 0 16 16"><path d="M2.4 3.8h4l1.1 1.3h6.1v7.2c0 .5-.4.9-.9.9H3.3c-.5 0-.9-.4-.9-.9V3.8Z" fill="none" style="stroke:currentColor" stroke-width="1.3"/></symbol>
+  <symbol id="i-structure" viewBox="0 0 16 16">
+    <g style="stroke:currentColor" stroke-width="1.3" stroke-linecap="round"><path d="M3.2 3.6h9.6M5.6 8h7.2M5.6 12.4h7.2"/></g>
+    <g style="fill:currentColor"><circle cx="3.2" cy="8" r="1"/><circle cx="3.2" cy="12.4" r="1"/></g>
+  </symbol>
+  <symbol id="i-build" viewBox="0 0 16 16">
+    <g style="stroke:currentColor" fill="none" stroke-width="1.3"><path d="M3.2 12.6 9.4 6.4l1.8 1.8-6.2 6.2H3.2v-1.8Z"/><path d="M10.4 4.6 12 3l1.8 1.8-1.6 1.6"/></g>
+  </symbol>
+  <symbol id="i-run" viewBox="0 0 16 16"><path d="M4.6 3.4 12.2 8l-7.6 4.6V3.4Z" fill="#55a76a"/></symbol>
+  <symbol id="i-debug" viewBox="0 0 16 16"><circle cx="8" cy="9" r="3.2" fill="none" stroke="#d1453b" stroke-width="1.3"/><path d="M8 5.8V3.4M4.9 7.1 3 6.1M11.1 7.1 13 6.1M5.2 11l-1.5 1.3M10.8 11l1.5 1.3" stroke="#d1453b" stroke-width="1.3" stroke-linecap="round"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 16 16"><rect x="4.4" y="4.4" width="7.2" height="7.2" rx="1.2" fill="none" style="stroke:currentColor" stroke-width="1.3"/></symbol>
+  <symbol id="i-search" viewBox="0 0 16 16"><g style="stroke:currentColor" fill="none" stroke-width="1.4"><circle cx="7.2" cy="7.2" r="3.6"/><path d="m10 10 3 3" stroke-linecap="round"/></g></symbol>
+  <symbol id="i-gear" viewBox="0 0 16 16">
+    <circle cx="8" cy="8" r="2.1" fill="none" style="stroke:currentColor" stroke-width="1.3"/>
+    <g style="stroke:currentColor" stroke-width="1.1" stroke-linecap="round"><path d="M8 2.4v1.5M8 12.1v1.5M2.4 8h1.5M12.1 8h1.5M4 4l1.1 1.1M10.9 10.9 12 12M12 4l-1.1 1.1M5.1 10.9 4 12"/></g>
+  </symbol>
+  <symbol id="i-kebab" viewBox="0 0 16 16"><g style="fill:currentColor"><circle cx="8" cy="3.6" r="1.1"/><circle cx="8" cy="8" r="1.1"/><circle cx="8" cy="12.4" r="1.1"/></g></symbol>
+  <symbol id="i-collapse" viewBox="0 0 16 16"><g style="stroke:currentColor" fill="none" stroke-width="1.3" stroke-linecap="round"><path d="M9.4 4 5.4 8l4 4M12.2 4v8"/></g></symbol>
+  <symbol id="i-refresh" viewBox="0 0 16 16"><g style="stroke:currentColor" fill="none" stroke-width="1.3" stroke-linecap="round"><path d="M12.4 8a4.4 4.4 0 1 1-1.4-3.2"/><path d="M12.6 2.8v2.8H9.8" stroke-width="1.2"/></g></symbol>
+  <symbol id="i-bell" viewBox="0 0 16 16">
+    <path d="M8 2.6a3.2 3.2 0 0 1 3.2 3.2v3l1 1.6H3.8l1-1.6v-3A3.2 3.2 0 0 1 8 2.6Z" fill="none" style="stroke:currentColor" stroke-width="1.2"/>
+    <path d="M6.8 12.4a1.3 1.3 0 0 0 2.4 0" fill="none" style="stroke:currentColor" stroke-width="1.1" stroke-linecap="round"/>
+  </symbol>
+  <symbol id="i-ai" viewBox="0 0 16 16"><path d="M8 2.4 9.2 6l3.6 1.2L9.2 8.4 8 12l-1.2-3.6L3.2 7.2 6.8 6 8 2.4Z" fill="none" style="stroke:currentColor" stroke-width="1.2"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 16 16">
+    <circle cx="8" cy="8" r="3" fill="none" style="stroke:currentColor" stroke-width="1.3"/>
+    <g style="stroke:currentColor" stroke-width="1.1" stroke-linecap="round"><path d="M8 2.2v1.4M8 12.4v1.4M2.2 8h1.4M12.4 8h1.4M3.9 3.9l1 1M11.1 11.1l1 1M12.1 3.9l-1 1M4.9 11.1l-1 1"/></g>
+  </symbol>
+  <symbol id="i-moon" viewBox="0 0 16 16"><path d="M12.4 9.6A5.2 5.2 0 0 1 6.4 3.6 5.4 5.4 0 1 0 12.4 9.6Z" fill="none" style="stroke:currentColor" stroke-width="1.3" stroke-linejoin="round"/></symbol>
+</defs></svg>
+
+<div class="doc">
+  <h1>X IDEA · 工作台界面设计稿 v3 · 深浅双主题</h1>
+  <p class="sub">
+    布局、尺寸、交互全部沿用 v2：<b>单行 40 px 顶栏</b>（无主工具栏行）、菜单默认隐藏（☰ / Alt）、底部面板默认收起、状态栏预留空槽、<b>仅 Windows 自绘窗口三键</b>、右侧只留通知与 Maven/Gradle。
+    这一版新增的是<b>主题</b>：同一套组件，两套 token——浅色照你的截图，深色照 IDEA 的 Darcula 观感。
+  </p>
+
+  <div class="decisions">
+    <div class="dec"><h4>主题模型</h4><p>一套组件 CSS/绘制代码，只换 24 个颜色 token；不写两套布局。</p></div>
+    <div class="dec"><h4>切换方式</h4><p>跟随系统 / 浅色 / 深色 三选一，即时生效，不需要重启。</p></div>
+    <div class="dec"><h4>保存位置</h4><p>与面板尺寸同一份本机设置（<code>ui.theme</code>），下次启动恢复。</p></div>
+  </div>
+
+  <!-- ================= 01 浅色 ================= -->
+  <section class="t-light" style="margin-top:26px">
+    <div class="sec-head" style="border-color:#d6dae0"><span class="no">01</span><h2 style="color:#1e1f22">主界面 · 浅色（默认，照截图）</h2>
+      <span class="hint">#f7f8fa 面板 / #ffffff 编辑区 / #3574f0 强调</span></div>
+
+    <div class="win main">
+      <div class="top">
+        <div class="ib"><svg width="16" height="16" style="color:#3c3f45"><use href="#i-hamburger"/></svg></div>
+        <div class="pill hover"><svg width="14" height="14" style="color:#6c707e"><use href="#i-app"/></svg><span style="font-weight:600">cloud-app-svc</span><span class="path">D:\workspace\…</span><span class="cv">▾</span></div>
+        <div class="vsep"></div>
+        <div class="pill off"><svg width="13" height="13" style="color:#a8adbd"><use href="#i-branch"/></svg><span>main</span><span class="cv">▾</span></div>
+        <div class="grow"></div>
+        <div class="runwidget">
+          <div class="name"><svg width="13" height="13" style="color:#a8adbd"><use href="#i-app"/></svg><span>Run Configuration</span><span class="cv">▾</span></div>
+          <div class="runbtn" style="opacity:.45"><svg width="14" height="14"><use href="#i-run"/></svg></div>
+          <div class="runbtn" style="opacity:.45"><svg width="14" height="14"><use href="#i-debug"/></svg></div>
+          <div class="runbtn" style="opacity:.45"><svg width="14" height="14" style="color:#6c707e"><use href="#i-stop"/></svg></div>
+          <div class="runbtn"><svg width="14" height="14" style="color:#6c707e"><use href="#i-kebab"/></svg></div>
+        </div>
+        <div class="vsep"></div>
+        <div class="ib off"><svg width="14" height="14" style="color:#a8adbd"><use href="#i-search"/></svg></div>
+        <div class="ib off"><svg width="14" height="14" style="color:#a8adbd"><use href="#i-ai"/></svg></div>
+        <div class="ib"><svg width="14" height="14" style="color:#6c707e"><use href="#i-gear"/></svg></div>
+        <div class="winb">—</div><div class="winb">▢</div><div class="winb close">✕</div>
+      </div>
+
+      <div class="body">
+        <div class="stripe">
+          <div class="sb on"><svg width="16" height="16" style="color:#1e1f22"><use href="#i-project"/></svg></div>
+          <div class="sb"><svg width="16" height="16" style="color:#6c707e"><use href="#i-structure"/></svg></div>
+          <div class="sb"><svg width="16" height="16" style="color:#6c707e"><use href="#i-git"/></svg></div>
+          <div class="grow"></div>
+          <div class="sb"><svg width="16" height="16" style="color:#6c707e"><use href="#i-build"/></svg></div>
+          <div class="sb"><svg width="16" height="16" style="color:#6c707e"><use href="#i-gear"/></svg></div>
+        </div>
+
+        <div class="panel tree">
+          <div class="tw-head">
+            <span class="t">Project</span><span class="cv">▾</span>
+            <div class="grow"></div>
+            <div class="hbtn hover"><svg width="14" height="14" style="color:#3c3f45"><use href="#i-refresh"/></svg></div>
+            <div class="hbtn"><svg width="14" height="14" style="color:#6c707e"><use href="#i-gear"/></svg></div>
+            <div class="hbtn"><svg width="14" height="14" style="color:#6c707e"><use href="#i-collapse"/></svg></div>
+            <div class="hbtn"><svg width="14" height="14" style="color:#6c707e"><use href="#i-kebab"/></svg></div>
+          </div>
+          <div class="tw-body">
+            <div class="node" style="padding-left:8px"><span class="tw">▾</span><span class="ic"><svg width="15" height="15"><use href="#i-folder-open"/></svg></span><span class="nm b">cloud-app-svc</span><span class="sub">D:\workspace\projects\…</span></div>
+            <div class="node" style="padding-left:24px"><span class="guide" style="left:20px"></span><span class="tw">▸</span><span class="ic"><svg width="15" height="15"><use href="#i-folder"/></svg></span><span class="nm">.idea</span></div>
+            <div class="node" style="padding-left:24px"><span class="guide" style="left:20px"></span><span class="tw">▾</span><span class="ic"><svg width="15" height="15"><use href="#i-folder-open"/></svg></span><span class="nm">cloud-app-api</span></div>
+            <div class="node" style="padding-left:40px"><span class="guide" style="left:20px"></span><span class="guide" style="left:36px"></span><span class="tw">▾</span><span class="ic"><svg width="15" height="15"><use href="#i-folder-open"/></svg></span><span class="nm">src</span></div>
+            <div class="node sel" style="padding-left:56px"><span class="guide" style="left:20px"></span><span class="guide" style="left:36px"></span><span class="guide" style="left:52px"></span><span class="tw"></span><span class="ic"><svg width="15" height="15"><use href="#i-maven"/></svg></span><span class="nm">pom.xml</span></div>
+            <div class="node" style="padding-left:56px"><span class="guide" style="left:20px"></span><span class="guide" style="left:36px"></span><span class="guide" style="left:52px"></span><span class="tw"></span><span class="ic"><svg width="15" height="15"><use href="#i-java"/></svg></span><span class="nm">Main.java</span></div>
+            <div class="node" style="padding-left:24px"><span class="guide" style="left:20px"></span><span class="tw">▸</span><span class="ic"><svg width="15" height="15"><use href="#i-folder"/></svg></span><span class="nm" style="color:#9aa0ad">target</span><span class="tag">已隐藏</span></div>
+            <div class="node" style="padding-left:24px"><span class="guide" style="left:20px"></span><span class="tw"></span><span class="ic"><svg width="15" height="15"><use href="#i-md"/></svg></span><span class="nm">README.md</span></div>
+          </div>
+        </div>
+
+        <div class="split hot"><span class="grip"></span></div>
+
+        <div class="editor">
+          <div class="tabs">
+            <div class="tab"><svg width="13" height="13"><use href="#i-java"/></svg><span>TokenExchangeAuthenticationToken.java</span><span class="x">✕</span></div>
+            <div class="tab active"><svg width="13" height="13"><use href="#i-maven"/></svg><span>pom.xml (cloud-app-svc)</span><span class="x">✕</span></div>
+          </div>
+          <div class="code">
+            <div class="curline" style="top:10px"></div>
+            <div class="gutter"><div class="cur">1</div><div>2</div><div>3</div><div>4</div><div>5</div><div>6</div><div>7</div><div>8</div><div>9</div><div>10</div><div>11</div><div>12</div></div>
+            <div class="src"><span class="pu">&lt;?</span><span class="kw">xml</span> <span class="an">version</span><span class="pu">=</span><span class="str">"1.0"</span> <span class="an">encoding</span><span class="pu">=</span><span class="str">"UTF-8"</span><span class="pu">?&gt;</span><span class="caret"></span>
+<span class="pu">&lt;</span><span class="kw">project</span> <span class="an">xmlns</span><span class="pu">=</span><span class="str">"http://maven.apache.org/POM/4.0.0"</span>
+         <span class="an">xmlns:xsi</span><span class="pu">=</span><span class="str">"http://www.w3.org/2001/XMLSchema-instance"</span><span class="pu">&gt;</span>
+    <span class="pu">&lt;</span><span class="kw">modelVersion</span><span class="pu">&gt;</span>4.0.0<span class="pu">&lt;/</span><span class="kw">modelVersion</span><span class="pu">&gt;</span>
+    <span class="pu">&lt;</span><span class="kw">parent</span><span class="pu">&gt;</span>
+        <span class="pu">&lt;</span><span class="kw">groupId</span><span class="pu">&gt;</span>com.dengxiujun.micro<span class="pu">&lt;/</span><span class="kw">groupId</span><span class="pu">&gt;</span>
+        <span class="pu">&lt;</span><span class="kw">artifactId</span><span class="pu">&gt;</span>cloud-app-module<span class="pu">&lt;/</span><span class="kw">artifactId</span><span class="pu">&gt;</span>
+        <span class="pu">&lt;</span><span class="kw">version</span><span class="pu">&gt;</span>1.0.0-SNAPSHOT<span class="pu">&lt;/</span><span class="kw">version</span><span class="pu">&gt;</span>
+    <span class="pu">&lt;/</span><span class="kw">parent</span><span class="pu">&gt;</span>
+    <span class="cm">&lt;!-- 只读预览：编辑未实现 --&gt;</span>
+<span class="pu">&lt;/</span><span class="kw">project</span><span class="pu">&gt;</span></div>
+          </div>
+        </div>
+
+        <div class="stripe right">
+          <div class="sb"><svg width="16" height="16" style="color:#6c707e"><use href="#i-bell"/></svg></div>
+          <div class="sb"><svg width="16" height="16"><use href="#i-maven"/></svg></div>
+        </div>
+      </div>
+
+      <div class="statusbar">
+        <div class="slot"></div><div class="vsep2"></div>
+        <div>项目目录已打开 · 文件树按需加载</div>
+        <div class="grow"></div>
+        <div class="slot"></div><div class="vsep2"></div><div class="slot"></div><div class="vsep2"></div>
+        <div>UTF-8</div><div class="vsep2"></div><div>LF</div><div class="vsep2"></div><div class="slot"></div>
+      </div>
+    </div>
+    <p class="cap">浅色：面板 #f7f8fa、编辑区 #ffffff、选中 #dbe5f7、当前行 #f6f7f9、边框 #e2e5ea。</p>
+  </section>
+
+  <!-- ================= 02 深色 ================= -->
+  <section class="t-dark" style="background:#1a1b1e;padding:20px;border-radius:12px;margin-left:-20px;margin-right:-20px">
+    <div class="sec-head" style="border-color:#393b40"><span class="no" style="color:#579bf5">02</span><h2 style="color:#dfe1e5">主界面 · 深色（Darcula 观感）</h2>
+      <span class="hint" style="color:#6f727a">#2b2d30 面板 / #1e1f22 编辑区 / 同一个 #3574f0</span></div>
+
+    <div class="win main" style="border-color:#141518">
+      <div class="top">
+        <div class="ib"><svg width="16" height="16" style="color:#dfe1e5"><use href="#i-hamburger"/></svg></div>
+        <div class="pill hover"><svg width="14" height="14" style="color:#8c8f96"><use href="#i-app"/></svg><span style="font-weight:600">cloud-app-svc</span><span class="path">D:\workspace\…</span><span class="cv">▾</span></div>
+        <div class="vsep"></div>
+        <div class="pill off"><svg width="13" height="13" style="color:#5c5f66"><use href="#i-branch"/></svg><span>main</span><span class="cv">▾</span></div>
+        <div class="grow"></div>
+        <div class="runwidget">
+          <div class="name"><svg width="13" height="13" style="color:#5c5f66"><use href="#i-app"/></svg><span>Run Configuration</span><span class="cv">▾</span></div>
+          <div class="runbtn" style="opacity:.45"><svg width="14" height="14"><use href="#i-run"/></svg></div>
+          <div class="runbtn" style="opacity:.45"><svg width="14" height="14"><use href="#i-debug"/></svg></div>
+          <div class="runbtn" style="opacity:.45"><svg width="14" height="14" style="color:#8c8f96"><use href="#i-stop"/></svg></div>
+          <div class="runbtn"><svg width="14" height="14" style="color:#8c8f96"><use href="#i-kebab"/></svg></div>
+        </div>
+        <div class="vsep"></div>
+        <div class="ib off"><svg width="14" height="14" style="color:#5c5f66"><use href="#i-search"/></svg></div>
+        <div class="ib off"><svg width="14" height="14" style="color:#5c5f66"><use href="#i-ai"/></svg></div>
+        <div class="ib"><svg width="14" height="14" style="color:#8c8f96"><use href="#i-gear"/></svg></div>
+        <div class="winb">—</div><div class="winb">▢</div><div class="winb close">✕</div>
+      </div>
+
+      <div class="body">
+        <div class="stripe">
+          <div class="sb on"><svg width="16" height="16" style="color:#dfe1e5"><use href="#i-project"/></svg></div>
+          <div class="sb"><svg width="16" height="16" style="color:#8c8f96"><use href="#i-structure"/></svg></div>
+          <div class="sb"><svg width="16" height="16" style="color:#8c8f96"><use href="#i-git"/></svg></div>
+          <div class="grow"></div>
+          <div class="sb"><svg width="16" height="16" style="color:#8c8f96"><use href="#i-build"/></svg></div>
+          <div class="sb"><svg width="16" height="16" style="color:#8c8f96"><use href="#i-gear"/></svg></div>
+        </div>
+
+        <div class="panel tree">
+          <div class="tw-head">
+            <span class="t">Project</span><span class="cv">▾</span>
+            <div class="grow"></div>
+            <div class="hbtn hover"><svg width="14" height="14" style="color:#dfe1e5"><use href="#i-refresh"/></svg></div>
+            <div class="hbtn"><svg width="14" height="14" style="color:#8c8f96"><use href="#i-gear"/></svg></div>
+            <div class="hbtn"><svg width="14" height="14" style="color:#8c8f96"><use href="#i-collapse"/></svg></div>
+            <div class="hbtn"><svg width="14" height="14" style="color:#8c8f96"><use href="#i-kebab"/></svg></div>
+          </div>
+          <div class="tw-body">
+            <div class="node" style="padding-left:8px"><span class="tw">▾</span><span class="ic"><svg width="15" height="15"><use href="#i-folder-open"/></svg></span><span class="nm b">cloud-app-svc</span><span class="sub">D:\workspace\projects\…</span></div>
+            <div class="node" style="padding-left:24px"><span class="guide" style="left:20px"></span><span class="tw">▸</span><span class="ic"><svg width="15" height="15"><use href="#i-folder"/></svg></span><span class="nm">.idea</span></div>
+            <div class="node" style="padding-left:24px"><span class="guide" style="left:20px"></span><span class="tw">▾</span><span class="ic"><svg width="15" height="15"><use href="#i-folder-open"/></svg></span><span class="nm">cloud-app-api</span></div>
+            <div class="node" style="padding-left:40px"><span class="guide" style="left:20px"></span><span class="guide" style="left:36px"></span><span class="tw">▾</span><span class="ic"><svg width="15" height="15"><use href="#i-folder-open"/></svg></span><span class="nm">src</span></div>
+            <div class="node sel" style="padding-left:56px"><span class="guide" style="left:20px"></span><span class="guide" style="left:36px"></span><span class="guide" style="left:52px"></span><span class="tw"></span><span class="ic"><svg width="15" height="15"><use href="#i-maven"/></svg></span><span class="nm">pom.xml</span></div>
+            <div class="node" style="padding-left:56px"><span class="guide" style="left:20px"></span><span class="guide" style="left:36px"></span><span class="guide" style="left:52px"></span><span class="tw"></span><span class="ic"><svg width="15" height="15"><use href="#i-java"/></svg></span><span class="nm">Main.java</span></div>
+            <div class="node" style="padding-left:24px"><span class="guide" style="left:20px"></span><span class="tw">▸</span><span class="ic"><svg width="15" height="15"><use href="#i-folder"/></svg></span><span class="nm" style="color:#6f727a">target</span><span class="tag">已隐藏</span></div>
+            <div class="node" style="padding-left:24px"><span class="guide" style="left:20px"></span><span class="tw"></span><span class="ic"><svg width="15" height="15"><use href="#i-md"/></svg></span><span class="nm">README.md</span></div>
+          </div>
+        </div>
+
+        <div class="split hot"><span class="grip"></span></div>
+
+        <div class="editor">
+          <div class="tabs">
+            <div class="tab"><svg width="13" height="13"><use href="#i-java"/></svg><span>TokenExchangeAuthenticationToken.java</span><span class="x">✕</span></div>
+            <div class="tab active"><svg width="13" height="13"><use href="#i-maven"/></svg><span>pom.xml (cloud-app-svc)</span><span class="x">✕</span></div>
+          </div>
+          <div class="code">
+            <div class="curline" style="top:10px"></div>
+            <div class="gutter"><div class="cur">1</div><div>2</div><div>3</div><div>4</div><div>5</div><div>6</div><div>7</div><div>8</div><div>9</div><div>10</div><div>11</div><div>12</div></div>
+            <div class="src"><span class="pu">&lt;?</span><span class="kw">xml</span> <span class="an">version</span><span class="pu">=</span><span class="str">"1.0"</span> <span class="an">encoding</span><span class="pu">=</span><span class="str">"UTF-8"</span><span class="pu">?&gt;</span><span class="caret"></span>
+<span class="pu">&lt;</span><span class="kw">project</span> <span class="an">xmlns</span><span class="pu">=</span><span class="str">"http://maven.apache.org/POM/4.0.0"</span>
+         <span class="an">xmlns:xsi</span><span class="pu">=</span><span class="str">"http://www.w3.org/2001/XMLSchema-instance"</span><span class="pu">&gt;</span>
+    <span class="pu">&lt;</span><span class="kw">modelVersion</span><span class="pu">&gt;</span>4.0.0<span class="pu">&lt;/</span><span class="kw">modelVersion</span><span class="pu">&gt;</span>
+    <span class="pu">&lt;</span><span class="kw">parent</span><span class="pu">&gt;</span>
+        <span class="pu">&lt;</span><span class="kw">groupId</span><span class="pu">&gt;</span>com.dengxiujun.micro<span class="pu">&lt;/</span><span class="kw">groupId</span><span class="pu">&gt;</span>
+        <span class="pu">&lt;</span><span class="kw">artifactId</span><span class="pu">&gt;</span>cloud-app-module<span class="pu">&lt;/</span><span class="kw">artifactId</span><span class="pu">&gt;</span>
+        <span class="pu">&lt;</span><span class="kw">version</span><span class="pu">&gt;</span>1.0.0-SNAPSHOT<span class="pu">&lt;/</span><span class="kw">version</span><span class="pu">&gt;</span>
+    <span class="pu">&lt;/</span><span class="kw">parent</span><span class="pu">&gt;</span>
+    <span class="cm">&lt;!-- 只读预览：编辑未实现 --&gt;</span>
+<span class="pu">&lt;/</span><span class="kw">project</span><span class="pu">&gt;</span></div>
+          </div>
+        </div>
+
+        <div class="stripe right">
+          <div class="sb"><svg width="16" height="16" style="color:#8c8f96"><use href="#i-bell"/></svg></div>
+          <div class="sb"><svg width="16" height="16"><use href="#i-maven"/></svg></div>
+        </div>
+      </div>
+
+      <div class="statusbar">
+        <div class="slot"></div><div class="vsep2"></div>
+        <div>项目目录已打开 · 文件树按需加载</div>
+        <div class="grow"></div>
+        <div class="slot"></div><div class="vsep2"></div><div class="slot"></div><div class="vsep2"></div>
+        <div>UTF-8</div><div class="vsep2"></div><div>LF</div><div class="vsep2"></div><div class="slot"></div>
+      </div>
+    </div>
+    <p class="cap" style="color:#8c8f96">深色：面板 #2b2d30、编辑区 #1e1f22、选中 #2e436e、当前行 #26282b、边框 #393b40、语法色换 Darcula 一套。</p>
+  </section>
+
+  <!-- ================= 03 组件对照 ================= -->
+  <section>
+    <div class="sec-head"><span class="no">03</span><h2>关键区域双主题对照</h2>
+      <span class="hint">同一份结构，只换 token；下面是逐项验收点</span></div>
+    <div class="pair">
+      <!-- light column -->
+      <div class="theme-card t-light">
+        <div class="theme-label"><svg width="13" height="13" style="color:#c9893b"><use href="#i-sun"/></svg>浅色</div>
+        <div class="theme-body">
+          <div class="demo">
+            <div class="demo-title">树：选中 / 悬停 / 已隐藏 / 无权限</div>
+            <div class="demo-body" style="padding:0 0 6px">
+              <div class="node sel" style="padding-left:10px"><span class="tw"></span><span class="ic"><svg width="15" height="15"><use href="#i-maven"/></svg></span><span class="nm">pom.xml</span></div>
+              <div class="node hover" style="padding-left:10px"><span class="tw"></span><span class="ic"><svg width="15" height="15"><use href="#i-java"/></svg></span><span class="nm">Main.java</span></div>
+              <div class="node" style="padding-left:10px"><span class="tw">▸</span><span class="ic"><svg width="15" height="15"><use href="#i-folder"/></svg></span><span class="nm" style="color:#9aa0ad">target</span><span class="tag">已隐藏</span></div>
+              <div class="node" style="padding-left:10px"><span class="tw">▸</span><span class="ic"><svg width="15" height="15"><use href="#i-folder"/></svg></span><span class="nm" style="color:#d1453b">private</span></div>
+            </div>
+          </div>
+          <div class="demo">
+            <div class="demo-title">标签页</div>
+            <div class="demo-body" style="padding:0">
+              <div class="tabs" style="height:32px"><div class="tab active"><svg width="12" height="12"><use href="#i-maven"/></svg><span>pom.xml</span><span class="x">✕</span></div><div class="tab"><svg width="12" height="12"><use href="#i-java"/></svg><span>Main.java</span><span class="x">✕</span></div></div>
+            </div>
+          </div>
+          <div class="demo">
+            <div class="demo-title">分隔条（悬停态）</div>
+            <div class="demo-body" style="padding:0;display:flex;height:70px">
+              <div style="width:70px;background:var(--bg-win)"></div>
+              <div class="split hot"><span class="grip"></span></div>
+              <div style="flex:1;background:var(--bg-editor)"></div>
+            </div>
+          </div>
+          <div class="demo">
+            <div class="demo-title">状态栏</div>
+            <div class="statusbar" style="border-top:0"><div class="slot"></div><div class="vsep2"></div><div>正在读取 src…</div><div class="grow"></div><div>UTF-8</div><div class="vsep2"></div><div>LF</div></div>
+          </div>
+          <div class="demo">
+            <div class="demo-title">菜单（已实现 / 未实现）</div>
+            <div class="menu-pop" style="border:0;box-shadow:none">
+              <div class="it2">Open Project…<span class="k">Ctrl+O</span></div>
+              <div class="it2 off">New…<span class="k">未实现</span></div>
+              <div class="sep2"></div>
+              <div class="it2 sel">Active Tool Window<span class="k">▸</span></div>
+            </div>
+          </div>
+          <div class="demo">
+            <div class="demo-title">空态</div>
+            <div class="empty"><svg width="22" height="22" style="color:var(--muted-2)"><use href="#i-folder-open"/></svg><div class="t">未打开文件</div><div class="cap">点击左侧文件以只读预览</div></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- dark column -->
+      <div class="theme-card t-dark">
+        <div class="theme-label"><svg width="13" height="13" style="color:#6b9bd1"><use href="#i-moon"/></svg>深色</div>
+        <div class="theme-body">
+          <div class="demo">
+            <div class="demo-title">树：选中 / 悬停 / 已隐藏 / 无权限</div>
+            <div class="demo-body" style="padding:0 0 6px">
+              <div class="node sel" style="padding-left:10px"><span class="tw"></span><span class="ic"><svg width="15" height="15"><use href="#i-maven"/></svg></span><span class="nm">pom.xml</span></div>
+              <div class="node hover" style="padding-left:10px"><span class="tw"></span><span class="ic"><svg width="15" height="15"><use href="#i-java"/></svg></span><span class="nm">Main.java</span></div>
+              <div class="node" style="padding-left:10px"><span class="tw">▸</span><span class="ic"><svg width="15" height="15"><use href="#i-folder"/></svg></span><span class="nm" style="color:#6f727a">target</span><span class="tag">已隐藏</span></div>
+              <div class="node" style="padding-left:10px"><span class="tw">▸</span><span class="ic"><svg width="15" height="15"><use href="#i-folder"/></svg></span><span class="nm" style="color:#c75450">private</span></div>
+            </div>
+          </div>
+          <div class="demo">
+            <div class="demo-title">标签页</div>
+            <div class="demo-body" style="padding:0">
+              <div class="tabs" style="height:32px"><div class="tab active"><svg width="12" height="12"><use href="#i-maven"/></svg><span>pom.xml</span><span class="x">✕</span></div><div class="tab"><svg width="12" height="12"><use href="#i-java"/></svg><span>Main.java</span><span class="x">✕</span></div></div>
+            </div>
+          </div>
+          <div class="demo">
+            <div class="demo-title">分隔条（悬停态）</div>
+            <div class="demo-body" style="padding:0;display:flex;height:70px">
+              <div style="width:70px;background:var(--bg-win)"></div>
+              <div class="split hot"><span class="grip"></span></div>
+              <div style="flex:1;background:var(--bg-editor)"></div>
+            </div>
+          </div>
+          <div class="demo">
+            <div class="demo-title">状态栏</div>
+            <div class="statusbar" style="border-top:0"><div class="slot"></div><div class="vsep2"></div><div>正在读取 src…</div><div class="grow"></div><div>UTF-8</div><div class="vsep2"></div><div>LF</div></div>
+          </div>
+          <div class="demo">
+            <div class="demo-title">菜单（已实现 / 未实现）</div>
+            <div class="menu-pop" style="border:0;box-shadow:none">
+              <div class="it2">Open Project…<span class="k">Ctrl+O</span></div>
+              <div class="it2 off">New…<span class="k">未实现</span></div>
+              <div class="sep2"></div>
+              <div class="it2 sel">Active Tool Window<span class="k">▸</span></div>
+            </div>
+          </div>
+          <div class="demo">
+            <div class="demo-title">空态</div>
+            <div class="empty"><svg width="22" height="22" style="color:var(--muted-2)"><use href="#i-folder-open"/></svg><div class="t">未打开文件</div><div class="cap">点击左侧文件以只读预览</div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= 04 tokens ================= -->
+  <section>
+    <div class="sec-head"><span class="no">04</span><h2>双主题 token 表</h2>
+      <span class="hint">实现时一个 <code>Theme</code> 结构体，两套取值；组件只读 token</span></div>
+    <div class="card">
+      <table>
+        <tr><th style="width:150px">Token</th><th style="width:180px">浅色</th><th style="width:180px">深色</th><th>用途</th></tr>
+        <tr><td>bg-win</td><td><span class="sw" style="background:#f7f8fa"></span><code>#f7f8fa</code></td><td><span class="sw" style="background:#2b2d30"></span><code>#2b2d30</code></td><td>顶栏、工具窗口、状态栏、未激活标签</td></tr>
+        <tr><td>bg-editor</td><td><span class="sw" style="background:#ffffff"></span><code>#ffffff</code></td><td><span class="sw" style="background:#1e1f22"></span><code>#1e1f22</code></td><td>编辑区、激活标签</td></tr>
+        <tr><td>bg-raise</td><td><span class="sw" style="background:#ebecf0"></span><code>#ebecf0</code></td><td><span class="sw" style="background:#313338"></span><code>#313338</code></td><td>输入框、徽标底</td></tr>
+        <tr><td>hover</td><td><span class="sw" style="background:#e9ebf0"></span><code>#e9ebf0</code></td><td><span class="sw" style="background:#393b40"></span><code>#393b40</code></td><td>悬停底色</td></tr>
+        <tr><td>border</td><td><span class="sw" style="background:#e2e5ea"></span><code>#e2e5ea</code></td><td><span class="sw" style="background:#393b40"></span><code>#393b40</code></td><td>区域分隔、标签分隔</td></tr>
+        <tr><td>border-strong</td><td><span class="sw" style="background:#d3d6dc"></span><code>#d3d6dc</code></td><td><span class="sw" style="background:#43454a"></span><code>#43454a</code></td><td>分隔条静止态、弹出框边</td></tr>
+        <tr><td>text</td><td><span class="sw" style="background:#1e1f22"></span><code>#1e1f22</code></td><td><span class="sw" style="background:#dfe1e5"></span><code>#dfe1e5</code></td><td>主文字</td></tr>
+        <tr><td>text-dim</td><td><span class="sw" style="background:#3c3f45"></span><code>#3c3f45</code></td><td><span class="sw" style="background:#bcbec4"></span><code>#bcbec4</code></td><td>次要文字、菜单项</td></tr>
+        <tr><td>muted</td><td><span class="sw" style="background:#6c707e"></span><code>#6c707e</code></td><td><span class="sw" style="background:#8c8f96"></span><code>#8c8f96</code></td><td>说明文字、未激活图标</td></tr>
+        <tr><td>muted-2</td><td><span class="sw" style="background:#9aa0ad"></span><code>#9aa0ad</code></td><td><span class="sw" style="background:#6f727a"></span><code>#6f727a</code></td><td>路径、行号、次要标记</td></tr>
+        <tr><td>disabled</td><td><span class="sw" style="background:#a8adbd"></span><code>#a8adbd</code></td><td><span class="sw" style="background:#5c5f66"></span><code>#5c5f66</code></td><td>未实现项</td></tr>
+        <tr><td>selection</td><td><span class="sw" style="background:#dbe5f7"></span><code>#dbe5f7</code></td><td><span class="sw" style="background:#2e436e"></span><code>#2e436e</code></td><td>树选中底（各配 1 px 内描边）</td></tr>
+        <tr><td>selection-line</td><td><span class="sw" style="background:#a8c3f0"></span><code>#a8c3f0</code></td><td><span class="sw" style="background:#4a6fa5"></span><code>#4a6fa5</code></td><td>选中内描边</td></tr>
+        <tr><td>accent</td><td><span class="sw" style="background:#3574f0"></span><code>#3574f0</code></td><td><span class="sw" style="background:#3574f0"></span><code>#3574f0</code></td><td>标签顶线、拖动高亮、焦点描边</td></tr>
+        <tr><td>accent-soft</td><td><span class="sw" style="background:#e8f0fe"></span><code>#e8f0fe</code></td><td><span class="sw" style="background:#25324a"></span><code>#25324a</code></td><td>选中菜单项底</td></tr>
+        <tr><td>current-line</td><td><span class="sw" style="background:#f6f7f9"></span><code>#f6f7f9</code></td><td><span class="sw" style="background:#26282b"></span><code>#26282b</code></td><td>当前行底色</td></tr>
+        <tr><td>success / warning / error</td><td><span class="sw" style="background:#55a76a"></span><code>#55a76a</code> <span class="sw" style="background:#c9893b"></span><code>#c9893b</code> <span class="sw" style="background:#d1453b"></span><code>#d1453b</code></td><td><span class="sw" style="background:#62b543"></span><code>#62b543</code> <span class="sw" style="background:#d6a53b"></span><code>#d6a53b</code> <span class="sw" style="background:#c75450"></span><code>#c75450</code></td><td>状态点、设置保存失败、不可读节点</td></tr>
+        <tr><td>syntax: keyword</td><td><span class="sw" style="background:#0033b3"></span><code>#0033b3</code></td><td><span class="sw" style="background:#cf8e6d"></span><code>#cf8e6d</code></td><td>关键字</td></tr>
+        <tr><td>syntax: string</td><td><span class="sw" style="background:#067d17"></span><code>#067d17</code></td><td><span class="sw" style="background:#6aab73"></span><code>#6aab73</code></td><td>字符串</td></tr>
+        <tr><td>syntax: comment</td><td><span class="sw" style="background:#8c8c8c"></span><code>#8c8c8c</code></td><td><span class="sw" style="background:#7a7e85"></span><code>#7a7e85</code></td><td>注释</td></tr>
+        <tr><td>syntax: number</td><td><span class="sw" style="background:#1750eb"></span><code>#1750eb</code></td><td><span class="sw" style="background:#2aacb8"></span><code>#2aacb8</code></td><td>数字</td></tr>
+        <tr><td>syntax: annotation</td><td><span class="sw" style="background:#9e880d"></span><code>#9e880d</code></td><td><span class="sw" style="background:#b3ae60"></span><code>#b3ae60</code></td><td>注解 / 属性名</td></tr>
+        <tr><td>syntax: function</td><td><span class="sw" style="background:#00627a"></span><code>#00627a</code></td><td><span class="sw" style="background:#56a8f5"></span><code>#56a8f5</code></td><td>方法名</td></tr>
+      </table>
+    </div>
+    <p class="cap">强调色 #3574f0 两套主题共用（IDEA 也一样）；只有容器色与语法色需要两套值，因此实现量是"一张表 + 一次取值"，不是两套界面。</p>
+  </section>
+
+  <!-- ================= 05 切换 ================= -->
+  <section>
+    <div class="sec-head"><span class="no">05</span><h2>主题切换交互</h2>
+      <span class="hint">三选一，即时生效，不重启</span></div>
+    <div class="row" style="display:flex;gap:16px;flex-wrap:wrap">
+      <div style="flex:1;min-width:340px">
+        <div class="card">
+          <table>
+            <tr><th style="width:130px">入口</th><th>行为</th></tr>
+            <tr><td>⚙ 过滤设置面板</td><td>新增"外观"分组：主题 = 跟随系统 / 浅色 / 深色（单选）；即时切换</td></tr>
+            <tr><td>View → Appearance</td><td>Theme 子菜单，与设置面板同一份状态（未接菜单前只保留设置面板入口）</td></tr>
+            <tr><td>跟随系统</td><td>读取 OS 的浅/深色偏好；系统切换时界面跟着变（不重启）</td></tr>
+            <tr><td>持久化</td><td><code>ui.theme</code> 写进本机设置；下次启动按保存值，默认"跟随系统"</td></tr>
+            <tr><td>切换影响范围</td><td>全部窗口内容即时重绘；已展开的树、打开的标签、面板尺寸都保持不变</td></tr>
+            <tr><td>不做什么</td><td>不做自定义配色、不做导入 IDEA 配色方案（插件可后续提供）</td></tr>
+          </table>
+        </div>
+      </div>
+      <div style="flex:0 0 380px">
+        <div class="card" style="padding:0;overflow:hidden">
+          <div class="t-light" style="display:flex">
+            <div style="flex:1;padding:12px;background:var(--bg-win);border-right:1px solid #d6dae0">
+              <div style="font-size:11.5px;color:var(--muted);margin-bottom:8px">外观</div>
+              <div style="font-size:12.5px;color:var(--text);margin-bottom:6px">主题</div>
+              <div style="display:flex;align-items:center;gap:8px;padding:5px 8px;border-radius:4px;background:var(--sel)">
+                <span style="width:12px;height:12px;border-radius:50%;border:2px solid var(--accent);box-sizing:border-box"></span>
+                <span style="font-size:12px">跟随系统</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;padding:5px 8px">
+                <span style="width:12px;height:12px;border-radius:50%;border:1px solid var(--border-strong);box-sizing:border-box"></span>
+                <svg width="12" height="12" style="color:var(--muted)"><use href="#i-sun"/></svg>
+                <span style="font-size:12px">浅色</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;padding:5px 8px">
+                <span style="width:12px;height:12px;border-radius:50%;border:1px solid var(--border-strong);box-sizing:border-box"></span>
+                <svg width="12" height="12" style="color:var(--muted)"><use href="#i-moon"/></svg>
+                <span style="font-size:12px">深色</span>
+              </div>
+            </div>
+            <div class="t-dark" style="flex:1;padding:12px;background:var(--bg-win)">
+              <div style="font-size:11.5px;color:var(--muted);margin-bottom:8px">外观</div>
+              <div style="font-size:12.5px;color:var(--text);margin-bottom:6px">主题</div>
+              <div style="display:flex;align-items:center;gap:8px;padding:5px 8px;border-radius:4px;background:var(--sel)">
+                <span style="width:12px;height:12px;border-radius:50%;border:2px solid var(--accent);box-sizing:border-box"></span>
+                <span style="font-size:12px">跟随系统</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;padding:5px 8px">
+                <span style="width:12px;height:12px;border-radius:50%;border:1px solid var(--border-strong);box-sizing:border-box"></span>
+                <svg width="12" height="12" style="color:var(--muted)"><use href="#i-sun"/></svg>
+                <span style="font-size:12px">浅色</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;padding:5px 8px">
+                <span style="width:12px;height:12px;border-radius:50%;border:1px solid var(--border-strong);box-sizing:border-box"></span>
+                <svg width="12" height="12" style="color:var(--muted)"><use href="#i-moon"/></svg>
+                <span style="font-size:12px">深色</span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <p class="cap">设置面板左右两半示意同一控件在两套主题下的样子。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= 06 图标 ================= -->
+  <section>
+    <div class="sec-head"><span class="no">06</span><h2>图标在双主题下</h2>
+      <span class="hint">彩色文件图标共用一套；目录/文本类需要两套底色</span></div>
+    <div class="pair">
+      <div class="theme-card t-light">
+        <div class="theme-label"><svg width="13" height="13" style="color:#c9893b"><use href="#i-sun"/></svg>浅色底</div>
+        <div class="theme-body">
+          <div class="icons">
+            <div class="it"><svg width="16" height="16"><use href="#i-java"/></svg><div class="l">Java<small>.java</small></div></div>
+            <div class="it"><svg width="16" height="16"><use href="#i-maven"/></svg><div class="l">Maven / Gradle<small>pom.xml · build.gradle</small></div></div>
+            <div class="it"><svg width="16" height="16"><use href="#i-rust"/></svg><div class="l">Rust<small>.rs</small></div></div>
+            <div class="it"><svg width="16" height="16"><use href="#i-xml"/></svg><div class="l">XML<small>.xml</small></div></div>
+            <div class="it"><svg width="16" height="16"><use href="#i-json"/></svg><div class="l">JSON<small>.json</small></div></div>
+            <div class="it"><svg width="16" height="16"><use href="#i-yaml"/></svg><div class="l">YAML<small>.yml</small></div></div>
+            <div class="it"><svg width="16" height="16"><use href="#i-md"/></svg><div class="l">Markdown<small>.md</small></div></div>
+            <div class="it"><svg width="16" height="16"><use href="#i-html"/></svg><div class="l">HTML<small>.html</small></div></div>
+            <div class="it"><svg width="16" height="16"><use href="#i-css"/></svg><div class="l">CSS<small>.css</small></div></div>
+            <div class="it"><svg width="16" height="16"><use href="#i-text"/></svg><div class="l">纯文本<small>.txt · .properties</small></div></div>
+            <div class="it"><svg width="16" height="16"><use href="#i-folder"/></svg><div class="l">目录（收起）</div></div>
+            <div class="it"><svg width="16" height="16"><use href="#i-folder-open"/></svg><div class="l">目录（展开）</div></div>
+            <div class="it"><svg width="16" height="16"><use href="#i-link"/></svg><div class="l">符号链接</div></div>
+          </div>
+        </div>
+      </div>
+      <div class="theme-card t-dark">
+        <div class="theme-label"><svg width="13" height="13" style="color:#6b9bd1"><use href="#i-moon"/></svg>深色底</div>
+        <div class="theme-body">
+          <div class="icons">
+            <div class="it"><svg width="16" height="16"><use href="#i-java"/></svg><div class="l">Java<small>.java</small></div></div>
+            <div class="it"><svg width="16" height="16"><use href="#i-maven"/></svg><div class="l">Maven / Gradle<small>pom.xml · build.gradle</small></div></div>
+            <div class="it"><svg width="16" height="16"><use href="#i-rust"/></svg><div class="l">Rust<small>.rs</small></div></div>
+            <div class="it"><svg width="16" height="16"><use href="#i-xml"/></svg><div class="l">XML<small>.xml</small></div></div>
+            <div class="it"><svg width="16" height="16"><use href="#i-json"/></svg><div class="l">JSON<small>.json</small></div></div>
+            <div class="it"><svg width="16" height="16"><use href="#i-yaml"/></svg><div class="l">YAML<small>.yml</small></div></div>
+            <div class="it"><svg width="16" height="16"><use href="#i-md"/></svg><div class="l">Markdown<small>.md</small></div></div>
+            <div class="it"><svg width="16" height="16"><use href="#i-html"/></svg><div class="l">HTML<small>.html</small></div></div>
+            <div class="it"><svg width="16" height="16"><use href="#i-css"/></svg><div class="l">CSS<small>.css</small></div></div>
+            <div class="it"><svg width="16" height="16"><use href="#i-text"/></svg><div class="l">纯文本<small>.txt · .properties</small></div></div>
+            <div class="it"><svg width="16" height="16"><use href="#i-folder"/></svg><div class="l">目录（收起）</div></div>
+            <div class="it"><svg width="16" height="16"><use href="#i-folder-open"/></svg><div class="l">目录（展开）</div></div>
+            <div class="it"><svg width="16" height="16"><use href="#i-link"/></svg><div class="l">符号链接</div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <p class="cap">只有"目录、文本文件、引导线"需要两套填充色（浅色底用浅灰蓝，深色底用 #454a52）；Java/Rust/Maven/XML/JSON 等彩色图标两套共用，深色下略微提亮。</p>
+  </section>
+
+  <!-- ================= 07 待定 ================= -->
+  <section>
+    <div class="sec-head"><span class="no">07</span><h2>需要你定的一点</h2>
+      <span class="hint">其余按 v2 已定稿内容执行</span></div>
+    <div class="diff">
+      <b>默认用哪套？</b>
+      <ul>
+        <li><b>跟随系统</b>（我建议）：Windows 深色用户打开就是深色，不用手动切；需要读系统偏好，实现量很小。</li>
+        <li><b>固定浅色</b>：与你给的截图完全一致，但深色系统用户会觉得刺眼。</li>
+        <li><b>固定深色</b>：码农审美常见默认，但与你截图不一致。</li>
+      </ul>
+      <b style="display:block;margin-top:10px">其它已定稿（沿用 v2）</b>
+      <ul>
+        <li>单行 40 px 顶栏、无主工具栏行；菜单默认隐藏（☰ / Alt）。</li>
+        <li>底部工具窗口默认收起；状态栏预留空槽。</li>
+        <li>窗口三键仅 Windows 自绘；macOS 原生红黄绿灯；Linux 系统装饰。</li>
+        <li>右侧工具窗口条只留通知与 Maven/Gradle。</li>
+      </ul>
+    </div>
+  </section>
+</div>
+</body>
+</html>
