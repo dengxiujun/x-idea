@@ -57,6 +57,10 @@ impl SettingsPage {
 /// Documented placeholder categories. They stay visible but cannot be opened.
 const UNAVAILABLE_CATEGORIES: &[&str] = &["快捷键", "插件", "版本控制", "工具", "高级设置"];
 
+/// Window size for the launcher and for the workbench; each view switch applies its preset.
+const WELCOME_WINDOW_SIZE: (f32, f32) = (900., 600.);
+const WORKBENCH_WINDOW_SIZE: (f32, f32) = (1400., 900.);
+
 pub struct Workbench {
     view: WorkbenchView,
     recent_store: Option<RecentProjectsStore>,
@@ -67,6 +71,7 @@ pub struct Workbench {
     welcome_search: Entity<InputState>,
     _welcome_search_subscription: Subscription,
     recent_menu: Option<PathBuf>,
+    pending_window_size: Option<(f32, f32)>,
     project: Option<ProjectView>,
     tabs: PreviewTabs,
     preview: PreviewView,
@@ -310,6 +315,7 @@ impl Workbench {
             welcome_search,
             _welcome_search_subscription: welcome_search_subscription,
             recent_menu: None,
+            pending_window_size: None,
             project: None,
             tabs: PreviewTabs::default(),
             preview: PreviewView::Empty,
@@ -485,6 +491,7 @@ impl Workbench {
         self.release_project();
         self.view = WorkbenchView::Welcome;
         self.recent_menu = None;
+        self.pending_window_size = Some(WELCOME_WINDOW_SIZE);
         self.status = "准备就绪 · 请选择项目目录".to_owned();
         self.welcome_search.update(cx, |input, cx| {
             input.set_value("", window, cx);
@@ -701,6 +708,7 @@ impl Workbench {
                             requests: HashMap::new(),
                         });
                         workbench.view = WorkbenchView::Project;
+                        workbench.pending_window_size = Some(WORKBENCH_WINDOW_SIZE);
                         workbench.record_recent_project(opened_root, cx);
                         workbench.status = "项目目录已打开 · 文件树按需加载".to_owned();
                         workbench.start_watching(watcher, cx);
@@ -3114,6 +3122,13 @@ impl Workbench {
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Resizing needs the window, which is only in hand while rendering.
+        if let Some((width, height)) = self.pending_window_size.take() {
+            let target = clamp_window_size(width, height, window.bounds(), cx);
+            if window.bounds().size != target {
+                window.resize(target);
+            }
+        }
         if self.view == WorkbenchView::Welcome {
             return div()
                 .flex()
@@ -3769,6 +3784,23 @@ fn welcome_nav_item(
                     .child(tag),
             )
         })
+}
+
+/// Keeps a preset window size inside the visible area, measured from the window's own
+/// origin: resizing does not move the window, so growing past the edge would push it off
+/// screen.
+fn clamp_window_size(width: f32, height: f32, bounds: Bounds<Pixels>, cx: &App) -> Size<Pixels> {
+    let preferred = size(px(width), px(height));
+    let Some(display) = cx.primary_display() else {
+        return preferred;
+    };
+    let visible = display.visible_bounds();
+    let max_width = visible.origin.x + visible.size.width - bounds.origin.x;
+    let max_height = visible.origin.y + visible.size.height - bounds.origin.y;
+    size(
+        px(width).min(max_width).max(px(1.)),
+        px(height).min(max_height).max(px(1.)),
+    )
 }
 
 /// Two-character badge for a project tile: initials of separated words, otherwise the first runes.
