@@ -1,5 +1,8 @@
+use std::fmt;
 use std::path::PathBuf;
-use x_idea_workspace::{ProjectSettings, WorkspaceSettings};
+use x_idea_workspace::{
+    FilterRule, FilterRuleError, ProjectSettings, RuleAction, WorkspaceSettings,
+};
 
 /// Which settings file a save or failure belongs to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -15,6 +18,100 @@ impl Scope {
             Self::Project => "项目设置",
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RuleEffect {
+    Current,
+    OverriddenLater,
+    OverriddenByProject,
+}
+
+impl RuleEffect {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Current => "当前生效",
+            Self::OverriddenLater => "被后续规则覆盖",
+            Self::OverriddenByProject => "被项目规则覆盖",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RuleDraftError {
+    Invalid(FilterRuleError),
+    Duplicate,
+}
+
+impl fmt::Display for RuleDraftError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::Invalid(FilterRuleError::Empty) => "请输入相对项目根的 glob。",
+            Self::Invalid(FilterRuleError::Absolute(_)) => {
+                "必须使用相对项目根的路径，不能输入绝对路径。"
+            }
+            Self::Invalid(FilterRuleError::ParentTraversal(_)) => "规则不能包含 ..。",
+            Self::Invalid(FilterRuleError::InvalidSeparator(_)) => {
+                "请使用 / 分隔路径，不能使用反斜杠。"
+            }
+            Self::Invalid(FilterRuleError::InvalidComponent(_)) => "规则包含无效路径字符。",
+            Self::Invalid(FilterRuleError::InvalidPattern(_)) => {
+                "glob 无效；仅支持 *、?、[] 与独占路径段的 **。"
+            }
+            Self::Duplicate => "相同模式和动作的规则已存在。",
+        };
+        formatter.write_str(message)
+    }
+}
+
+pub fn build_rule(
+    input: &str,
+    action: RuleAction,
+    existing: &[FilterRule],
+) -> Result<FilterRule, RuleDraftError> {
+    let rule = FilterRule::new(input, action).map_err(RuleDraftError::Invalid)?;
+    if existing.iter().any(|candidate| candidate == &rule) {
+        return Err(RuleDraftError::Duplicate);
+    }
+    Ok(rule)
+}
+
+pub fn rule_effect(
+    scope: Scope,
+    index: usize,
+    global_rules: &[FilterRule],
+    project_rules: &[FilterRule],
+) -> RuleEffect {
+    let rules = match scope {
+        Scope::Global => global_rules,
+        Scope::Project => project_rules,
+    };
+    let Some(rule) = rules.get(index) else {
+        return RuleEffect::Current;
+    };
+    if rules[index + 1..]
+        .iter()
+        .any(|later| later.path == rule.path)
+    {
+        return RuleEffect::OverriddenLater;
+    }
+    if scope == Scope::Global
+        && project_rules
+            .iter()
+            .any(|project| project.path == rule.path)
+    {
+        return RuleEffect::OverriddenByProject;
+    }
+    RuleEffect::Current
+}
+
+pub fn move_rule(rules: &mut Vec<FilterRule>, from: usize, to: usize) -> bool {
+    if from >= rules.len() || to >= rules.len() || from == to {
+        return false;
+    }
+    let rule = rules.remove(from);
+    rules.insert(to, rule);
+    true
 }
 
 /// One apply request, before any file has been written.
@@ -233,6 +330,73 @@ mod tests {
         };
         assert!(partial.all_ok());
         assert_eq!(partial.reports().len(), 1);
+    }
+
+    #[test]
+    fn rule_builder_validates_and_only_rejects_exact_duplicates() {
+        let hide = FilterRule::new("**/*.log", RuleAction::Hide).unwrap();
+        let existing = vec![hide.clone()];
+        assert_eq!(
+            build_rule("**/*.log", RuleAction::Hide, &existing),
+            Err(RuleDraftError::Duplicate)
+        );
+        assert_eq!(
+            build_rule("**/*.log", RuleAction::Show, &existing)
+                .unwrap()
+                .action,
+            RuleAction::Show
+        );
+        assert!(matches!(
+            build_rule(r"build\\**", RuleAction::Hide, &[]),
+            Err(RuleDraftError::Invalid(FilterRuleError::InvalidSeparator(
+                _
+            )))
+        ));
+    }
+
+    #[test]
+    fn rule_effect_reports_only_provable_same_pattern_overrides() {
+        let global = vec![
+            FilterRule::new("**/*.log", RuleAction::Hide).unwrap(),
+            FilterRule::new("**/*.log", RuleAction::Show).unwrap(),
+            FilterRule::new("build/**", RuleAction::Show).unwrap(),
+        ];
+        let project = vec![FilterRule::new("build/**", RuleAction::Hide).unwrap()];
+        assert_eq!(
+            rule_effect(Scope::Global, 0, &global, &project),
+            RuleEffect::OverriddenLater
+        );
+        assert_eq!(
+            rule_effect(Scope::Global, 1, &global, &project),
+            RuleEffect::Current
+        );
+        assert_eq!(
+            rule_effect(Scope::Global, 2, &global, &project),
+            RuleEffect::OverriddenByProject
+        );
+        assert_eq!(
+            rule_effect(Scope::Project, 0, &global, &project),
+            RuleEffect::Current
+        );
+    }
+
+    #[test]
+    fn moving_rules_preserves_order_and_rejects_invalid_indices() {
+        let mut rules = vec![
+            FilterRule::new("a", RuleAction::Hide).unwrap(),
+            FilterRule::new("b", RuleAction::Hide).unwrap(),
+            FilterRule::new("c", RuleAction::Hide).unwrap(),
+        ];
+        assert!(move_rule(&mut rules, 0, 2));
+        assert_eq!(
+            rules
+                .iter()
+                .map(|rule| rule.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b", "c", "a"]
+        );
+        assert!(!move_rule(&mut rules, 2, 2));
+        assert!(!move_rule(&mut rules, 3, 0));
     }
 }
 
