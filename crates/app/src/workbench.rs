@@ -14,6 +14,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::{ScrollbarMode, ScrollbarStyles, Theme as ScrollbarTheme};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::cell::Cell;
@@ -1987,13 +1988,16 @@ impl Workbench {
         let theme = self.theme();
         let path = row.path.clone();
         let icon = classify_file_icon(&row.path, row.kind);
-        let marker = match row.kind {
+        let directory_marker = match row.kind {
+            NodeKind::Directory if !row.loading && row.expanded => Some(IconName::ChevronDown),
+            NodeKind::Directory if !row.loading => Some(IconName::ChevronRight),
+            _ => None,
+        };
+        let marker_text = match row.kind {
             NodeKind::Directory if row.loading => "…",
-            NodeKind::Directory if row.expanded => "▾",
-            NodeKind::Directory => "▸",
-            NodeKind::File => "·",
             NodeKind::Symlink => "↗",
             NodeKind::Other => "?",
+            NodeKind::Directory | NodeKind::File => "",
         };
         let mut line = div()
             .id(format!("tree:{}", row.path.display()))
@@ -2013,9 +2017,17 @@ impl Workbench {
             })
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .w(px(12.))
                     .text_color(rgb(theme.muted_2))
-                    .child(marker),
+                    .when_some(directory_marker, |marker, icon| {
+                        marker.child(Icon::new(icon).xsmall())
+                    })
+                    .when(directory_marker.is_none(), |marker| {
+                        marker.child(marker_text)
+                    }),
             )
             .child(file_icon_badge(icon, row.expanded, theme))
             .child(div().flex_none().whitespace_nowrap().child(row.name));
