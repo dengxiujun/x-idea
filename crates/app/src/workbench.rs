@@ -2741,7 +2741,7 @@ impl Workbench {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(px(6.))
                     .pb_3()
                     .border_b_1()
                     .border_color(rgb(theme.border))
@@ -2752,12 +2752,19 @@ impl Workbench {
                             .h(px(30.))
                             .child(Input::new(&self.welcome_search)),
                     )
-                    .child(disabled_action_button("新建项目", theme))
                     .child(
-                        primary_action_button("welcome-open", "打开…", theme)
-                            .on_click(cx.listener(|this, _, _, cx| this.open_project(cx))),
-                    )
-                    .child(disabled_action_button("从 VCS 获取", theme)),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .flex_none()
+                            .child(welcome_disabled_action_button("新建项目", theme))
+                            .child(
+                                welcome_primary_action_button("welcome-open", "打开项目", theme)
+                                    .on_click(cx.listener(|this, _, _, cx| this.open_project(cx))),
+                            )
+                            .child(welcome_disabled_action_button("从 VCS 获取", theme)),
+                    ),
             )
             .when_some(opening_status, |main, status| {
                 let color = if status.contains("失败") || status.contains("无法") {
@@ -3948,6 +3955,45 @@ fn action_button(
         .hover(move |button| button.bg(rgb(theme.hover)))
         .active(|button| button.opacity(0.8))
         .cursor_pointer()
+        .child(label.into())
+}
+
+fn welcome_primary_action_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    theme: WorkbenchTheme,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .h(px(30.))
+        .px(px(10.))
+        .text_size(px(12.))
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(theme.accent))
+        .bg(rgb(theme.accent))
+        .text_color(rgb(0xffffff))
+        .hover(|button| button.opacity(0.9))
+        .active(|button| button.opacity(0.8))
+        .cursor_pointer()
+        .child(label.into())
+}
+
+fn welcome_disabled_action_button(label: impl Into<SharedString>, theme: WorkbenchTheme) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .h(px(30.))
+        .px(px(10.))
+        .text_size(px(12.))
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(theme.border))
+        .bg(rgb(theme.raised))
+        .text_color(rgb(theme.disabled))
+        .opacity(0.62)
         .child(label.into())
 }
 
