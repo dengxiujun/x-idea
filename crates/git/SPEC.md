@@ -28,7 +28,11 @@ tags:
 
 ## Read model
 
-所有读取结果携带 `RepositorySnapshotId`，至少绑定 worktree identity、HEAD 对象、符号引用、index 指纹与工作树观察版本。UI 只能组合来自同一快照的数据；选择、diff 或提交详情落后于当前快照时丢弃结果并重新请求，不能把旧 diff 显示成当前改动。
+所有读取结果携带 `RepositorySnapshotId`，至少绑定 worktree identity、HEAD 对象与符号引用、index 内容指纹、查询涉及的引用状态及工作树观察代次。工作树观察代次用于主动失效而非一致性证明：监听可能漏报或延迟；状态与 diff 必须另行校验所读取路径的内容版本，不能只比较文件时间戳。身份不等于长期有效的“整仓库原子快照”，UI 只能组合已证实属于同一有效读取代次的结果；过期的选择、diff 或提交详情必须丢弃并重新请求。
+
+### Consistent read and invalidation
+
+一次状态、diff 或历史请求开始时记录仓库身份、HEAD 符号引用与对象、index 内容指纹，以及本次查询相关的 refs / 路径版本；读取结束时重验这些输入与本次读取期间的观察代次。关键输入改变则有界重试，仍变化时返回明确的 `StaleSnapshot` / `RepositoryBusy`，不发布半旧半新的结果。工作树版本按本次请求实际读取的路径核验，不为得到快照 ID 而递归读取整个仓库；校验不充分时不得将结果标为一致。引用历史分页游标绑定查询参数、引用集合与起点和快照代次；refs 变化时丢弃游标并从第一页重新请求，不把新旧页拼接成一张图。外部 Git 不经过服务写锁，因此监听仅提示失效；显式刷新、使用缓存前及提交前均需重新核对相关输入。取消或关闭工作区后，旧请求不得回填 UI。
 
 ### Status and local changes
 
@@ -68,7 +72,7 @@ Git 工具窗口由应用层渲染，服务只提供数据、能力与命令结�
 - **Local Changes**：change list / 外部暂存 / 未跟踪与冲突分组，选择项后按快照加载 diff；风险状态以结构化标志呈现。
 - **Log**：引用树、分页提交图和按需详情；过滤器生成新查询并取消旧查询。
 - 加载、空、非仓库、失败、仓库忙、快照过期均有独立状态；没有真实数据时不填造分支、提交、作者或统计。
-- 未实现或当前后端不支持的写操作保持禁用，并显示原因。
+- 未实现或当前后端不支持的写操作保持禁用，并显示原因。隔离提交未完成安全验收前，Local Changes 的提交说明输入区与提交按钮一同禁用；不能只禁用按钮却留下可编辑的提交说明。
 
 待审阅的深浅主题设计草案为 `docs/design/git-local-changes-dark-v1.html`、`docs/design/git-local-changes-light-v1.html`、`docs/design/git-log-dark-v1.html` 与 `docs/design/git-log-light-v1.html`。
 
