@@ -1,8 +1,14 @@
-//! Git repository metadata and the existing project-settings exclude operation.
+//! Git repository metadata, read-only local changes and the existing
+//! project-settings exclude operation.
 //! Synchronous APIs must be called from a background executor, never the UI thread.
+mod diff;
 mod settings;
+mod status;
+pub use diff::{Diff, DiffBase, DiffHunk, DiffLine, DiffLineKind, DiffSnapshot, diff};
 pub use settings::{ExcludeOutcome, GitSettingsError, ensure_project_settings_excluded};
+pub use status::{ChangeKind, StatusEntry, StatusGroup, StatusSnapshot, status};
 use std::{
+    ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -64,6 +70,13 @@ pub struct RepositorySnapshot {
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<(bool, Vec<u8>), Error> {
+    let args = args.iter().map(OsStr::new).collect::<Vec<_>>();
+    git_os(root, &args)
+}
+
+/// Every Git argument, including paths, is passed as a separate `OsStr` argument;
+/// no shell and no lossy string conversion is involved.
+fn git_os(root: &Path, args: &[&OsStr]) -> Result<(bool, Vec<u8>), Error> {
     let mut child = Command::new("git")
         .args(["-C"])
         .arg(root)
@@ -139,21 +152,33 @@ fn directory(root: &Path, args: &[&str]) -> Result<PathBuf, Error> {
         root.join(path)
     })?)
 }
-#[cfg(unix)]
 fn git_path(mut bytes: Vec<u8>) -> Result<PathBuf, Error> {
-    use std::os::unix::ffi::OsStringExt;
     while bytes.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
         bytes.pop();
     }
-    Ok(std::ffi::OsString::from_vec(bytes).into())
+    os_path(&bytes)
+}
+
+/// Convert raw Git path bytes into a platform path. Unix keeps every byte losslessly;
+/// other platforms require the UTF-8 form Git reports there.
+#[cfg(unix)]
+pub(crate) fn os_path(bytes: &[u8]) -> Result<PathBuf, Error> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(PathBuf::from(OsStr::from_bytes(bytes)))
 }
 #[cfg(not(unix))]
-fn git_path(bytes: Vec<u8>) -> Result<PathBuf, Error> {
+pub(crate) fn os_path(bytes: &[u8]) -> Result<PathBuf, Error> {
     Ok(PathBuf::from(
-        String::from_utf8(bytes)
-            .map_err(|_| Error::Git("invalid path".into()))?
-            .trim_end_matches(['\r', '\n']),
+        std::str::from_utf8(bytes).map_err(|_| Error::Git("invalid path encoding".into()))?,
     ))
+}
+
+/// Compare repository metadata read by two snapshots, ignoring their read epochs.
+pub(crate) fn same_metadata(left: &RepositorySnapshotId, right: &RepositorySnapshotId) -> bool {
+    left.identity == right.identity
+        && left.head == right.head
+        && left.index_fingerprint == right.index_fingerprint
+        && left.refs == right.refs
 }
 fn fingerprint(path: &Path) -> Result<Option<[u8; 32]>, Error> {
     use io::Read;

@@ -156,6 +156,7 @@ pub struct Workbench {
     watch_stop: Option<Arc<AtomicBool>>,
     watch_task: Option<Task<()>>,
     branch_refresh_task: Option<Task<()>>,
+    git_panel: GitPanelState,
     theme_kind: ThemeKind,
     _appearance_subscription: Subscription,
     _activation_subscription: Subscription,
@@ -194,6 +195,74 @@ impl BranchRefreshState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GitSelection {
+    path: PathBuf,
+    group: x_idea_git::StatusGroup,
+    base: x_idea_git::DiffBase,
+}
+
+enum GitStatusView {
+    Idle,
+    Loading,
+    Ready(x_idea_git::StatusSnapshot),
+    NotRepository,
+    Stale,
+    Error(String),
+}
+
+enum GitDiffView {
+    Empty,
+    Loading,
+    Ready(Box<x_idea_git::DiffSnapshot>),
+    Stale,
+    Unavailable(String),
+    Error(String),
+}
+
+struct GitPanelState {
+    epoch: u64,
+    status_request: u64,
+    status_in_flight: bool,
+    status: GitStatusView,
+    selected: Option<GitSelection>,
+    diff_request: u64,
+    diff_in_flight: bool,
+    diff: GitDiffView,
+}
+
+impl Default for GitPanelState {
+    fn default() -> Self {
+        Self {
+            epoch: 1,
+            status_request: 0,
+            status_in_flight: false,
+            status: GitStatusView::Idle,
+            selected: None,
+            diff_request: 0,
+            diff_in_flight: false,
+            diff: GitDiffView::Empty,
+        }
+    }
+}
+
+impl GitPanelState {
+    fn reset(&mut self) {
+        let epoch = self.epoch.wrapping_add(1);
+        *self = Self {
+            epoch,
+            ..Self::default()
+        };
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected = None;
+        self.diff_request = self.diff_request.wrapping_add(1);
+        self.diff_in_flight = false;
+        self.diff = GitDiffView::Empty;
+    }
+}
+
 struct ProjectView {
     project: Arc<Project>,
     root: PathBuf,
@@ -223,6 +292,7 @@ enum BottomTool {
     Problems,
     Build,
     Terminal,
+    Git,
 }
 
 impl BottomTool {
@@ -231,6 +301,7 @@ impl BottomTool {
             Self::Problems => "Problems",
             Self::Build => "Build",
             Self::Terminal => "Terminal",
+            Self::Git => "Git",
         }
     }
 }
@@ -404,6 +475,9 @@ impl Workbench {
         let activation_subscription = cx.observe_window_activation(window, |workbench, _, cx| {
             crate::menus::install(cx, workbench.menu_scope());
             workbench.refresh_branch(cx);
+            if workbench.bottom_tool == Some(BottomTool::Git) {
+                workbench.refresh_git_status(cx);
+            }
         });
         let window_handle = window.window_handle();
         let mut workbench = Self {
@@ -456,6 +530,7 @@ impl Workbench {
             watch_stop: None,
             watch_task: None,
             branch_refresh_task: None,
+            git_panel: GitPanelState::default(),
             theme_kind,
             _appearance_subscription: appearance_subscription,
             _activation_subscription: activation_subscription,
@@ -598,6 +673,7 @@ impl Workbench {
         self.watch_suppression = None;
         self.watch_task = None;
         self.branch_refresh_task = None;
+        self.git_panel.reset();
     }
 
     /// Leaves the workbench for the welcome screen: a new launcher window replaces this one, so
@@ -886,6 +962,9 @@ impl Workbench {
                         return false;
                     }
                     workbench.refresh_branch(cx);
+                    if workbench.bottom_tool == Some(BottomTool::Git) {
+                        workbench.refresh_git_status(cx);
+                    }
                     true
                 });
                 if !matches!(alive, Ok(true)) {
@@ -921,6 +1000,188 @@ impl Workbench {
                 if project.branch != branch {
                     project.branch = branch;
                     cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_git_status(&mut self, cx: &mut Context<Self>) {
+        self.request_git_status(false, cx);
+    }
+
+    fn request_git_status(&mut self, force: bool, cx: &mut Context<Self>) {
+        let Some(root) = self.project.as_ref().map(|project| project.root.clone()) else {
+            self.git_panel.status = GitStatusView::Idle;
+            self.git_panel.clear_selection();
+            return;
+        };
+        if self.git_panel.status_in_flight && !force {
+            return;
+        }
+        self.git_panel.status_request = self.git_panel.status_request.wrapping_add(1);
+        let request = self.git_panel.status_request;
+        let epoch = self.git_panel.epoch;
+        self.git_panel.status_in_flight = true;
+        if !matches!(&self.git_panel.status, GitStatusView::Ready(_)) {
+            self.git_panel.status = GitStatusView::Loading;
+        }
+        let task_root = root.clone();
+        let task = cx.background_executor().spawn(async move {
+            let result = x_idea_git::status(task_root.as_path());
+            (task_root, result)
+        });
+        cx.spawn(async move |this, cx| {
+            let (root, result) = task.await;
+            let _ = this.update(cx, |workbench, cx| {
+                if workbench.git_panel.epoch != epoch
+                    || workbench
+                        .project
+                        .as_ref()
+                        .map(|project| project.root.as_path())
+                        != Some(root.as_path())
+                    || workbench.git_panel.status_request != request
+                {
+                    return;
+                }
+                workbench.git_panel.status_in_flight = false;
+                workbench.apply_git_status_result(result, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn apply_git_status_result(
+        &mut self,
+        result: Result<x_idea_git::StatusSnapshot, x_idea_git::Error>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(snapshot) => {
+                let previous_entries = match &self.git_panel.status {
+                    GitStatusView::Ready(previous) => Some(previous.entries.clone()),
+                    _ => None,
+                };
+                let selection_exists = self.git_panel.selected.as_ref().is_some_and(|selected| {
+                    snapshot
+                        .entries
+                        .iter()
+                        .any(|entry| entry.path == selected.path && entry.group == selected.group)
+                });
+                if !selection_exists {
+                    self.git_panel.clear_selection();
+                }
+                if self.git_panel.selected.is_none()
+                    && let Some(entry) = snapshot.entries.first()
+                {
+                    self.git_panel.selected = Some(git_selection_for(entry));
+                }
+                let entries_changed =
+                    previous_entries.as_deref() != Some(snapshot.entries.as_slice());
+                self.git_panel.status = GitStatusView::Ready(snapshot);
+                if self.git_panel.selected.is_some()
+                    && (entries_changed || !self.git_panel.diff_in_flight)
+                {
+                    self.refresh_git_diff(cx);
+                }
+            }
+            Err(x_idea_git::Error::NotRepository) => {
+                self.git_panel.status = GitStatusView::NotRepository;
+                self.git_panel.clear_selection();
+            }
+            Err(x_idea_git::Error::StaleSnapshot) => {
+                self.git_panel.status = GitStatusView::Stale;
+                self.git_panel.diff = GitDiffView::Stale;
+            }
+            Err(error) => {
+                self.git_panel.status = GitStatusView::Error(git_error_text(&error));
+                self.git_panel.clear_selection();
+            }
+        }
+    }
+
+    fn select_git_selection(&mut self, selection: GitSelection, cx: &mut Context<Self>) {
+        if self.git_panel.selected.as_ref() == Some(&selection) {
+            return;
+        }
+        self.git_panel.selected = Some(selection.clone());
+        self.git_panel.diff_request = self.git_panel.diff_request.wrapping_add(1);
+        self.git_panel.diff_in_flight = false;
+        if selection.group == x_idea_git::StatusGroup::Conflict {
+            self.git_panel.diff =
+                GitDiffView::Unavailable("冲突项暂不显示文本 Diff；请先解决冲突".to_owned());
+            return;
+        }
+        self.git_panel.diff = GitDiffView::Loading;
+        self.refresh_git_diff(cx);
+    }
+
+    fn refresh_git_diff(&mut self, cx: &mut Context<Self>) {
+        let Some(selection) = self.git_panel.selected.clone() else {
+            return;
+        };
+        if selection.group == x_idea_git::StatusGroup::Conflict {
+            return;
+        }
+        if self.git_panel.diff_in_flight {
+            return;
+        }
+        let Some(root) = self.project.as_ref().map(|project| project.root.clone()) else {
+            return;
+        };
+        self.git_panel.diff_request = self.git_panel.diff_request.wrapping_add(1);
+        let request = self.git_panel.diff_request;
+        let epoch = self.git_panel.epoch;
+        self.git_panel.diff_in_flight = true;
+        if !matches!(&self.git_panel.diff, GitDiffView::Ready(diff) if diff.path == selection.path && diff.base == selection.base)
+        {
+            self.git_panel.diff = GitDiffView::Loading;
+        }
+        let task_root = root.clone();
+        let task_selection = selection.clone();
+        let task = cx.background_executor().spawn(async move {
+            let result = x_idea_git::diff(
+                task_root.as_path(),
+                task_selection.base,
+                &task_selection.path,
+            );
+            (task_root, task_selection, result)
+        });
+        cx.spawn(async move |this, cx| {
+            let (root, selection, result) = task.await;
+            let _ = this.update(cx, |workbench, cx| {
+                if workbench.git_panel.epoch != epoch
+                    || workbench
+                        .project
+                        .as_ref()
+                        .map(|project| project.root.as_path())
+                        != Some(root.as_path())
+                    || workbench.git_panel.diff_request != request
+                    || workbench.git_panel.selected.as_ref() != Some(&selection)
+                {
+                    return;
+                }
+                workbench.git_panel.diff_in_flight = false;
+                match result {
+                    Ok(diff) => {
+                        let state_matches = match &workbench.git_panel.status {
+                            GitStatusView::Ready(status) => same_git_metadata(&status.id, &diff.id),
+                            _ => false,
+                        };
+                        if state_matches {
+                            workbench.git_panel.diff = GitDiffView::Ready(Box::new(diff));
+                        } else {
+                            workbench.git_panel.diff = GitDiffView::Stale;
+                            workbench.refresh_git_status(cx);
+                        }
+                    }
+                    Err(x_idea_git::Error::StaleSnapshot) => {
+                        workbench.git_panel.diff = GitDiffView::Stale;
+                        workbench.refresh_git_status(cx);
+                    }
+                    Err(error) => {
+                        workbench.git_panel.diff = GitDiffView::Error(git_error_text(&error));
+                    }
                 }
             });
         })
@@ -1012,6 +1273,9 @@ impl Workbench {
         }
         self.reload_directories(directories.into_iter().collect(), cx);
         self.reload_preview_if_needed(&batch.paths, batch.needs_full_refresh, cx);
+        if self.bottom_tool == Some(BottomTool::Git) {
+            self.refresh_git_status(cx);
+        }
     }
 
     /// Rebuilds the filter state from the root `.gitignore` without losing expansion state.
@@ -1224,6 +1488,9 @@ impl Workbench {
 
     fn toggle_bottom_tool(&mut self, tool: BottomTool, cx: &mut Context<Self>) {
         self.bottom_tool = (self.bottom_tool != Some(tool)).then_some(tool);
+        if self.bottom_tool == Some(BottomTool::Git) {
+            self.request_git_status(true, cx);
+        }
         cx.notify();
     }
 
@@ -3432,8 +3699,11 @@ impl Workbench {
             .child(content)
     }
 
-    fn render_bottom_content(&self) -> impl IntoElement {
+    fn render_bottom_content(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme();
+        if self.bottom_tool == Some(BottomTool::Git) {
+            return self.render_git_panel(theme, cx);
+        }
         let label = self.bottom_tool.map(BottomTool::label).unwrap_or_default();
         div()
             .flex()
@@ -3450,6 +3720,325 @@ impl Workbench {
                     .text_color(rgb(theme.muted))
                     .child(format!("{label} 工具窗口尚未实现。")),
             )
+            .into_any_element()
+    }
+
+    fn render_git_panel(&self, theme: WorkbenchTheme, cx: &mut Context<Self>) -> AnyElement {
+        let header = div()
+            .flex()
+            .items_center()
+            .h(px(34.))
+            .flex_none()
+            .bg(rgb(theme.background))
+            .border_b_1()
+            .border_color(rgb(theme.border))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h_full()
+                    .px_3()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Git"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h_full()
+                    .px_3()
+                    .text_size(px(12.5))
+                    .border_b_2()
+                    .border_color(rgb(theme.accent))
+                    .child("Local Changes"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h_full()
+                    .px_3()
+                    .text_size(px(12.5))
+                    .text_color(rgb(theme.disabled))
+                    .child("Log · 尚未提供"),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .pr_2()
+                    .child(
+                        action_button("git-refresh", "刷新", theme).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.request_git_status(true, cx);
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            );
+        let body = div()
+            .flex()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_hidden()
+            .child(self.render_git_changes(theme, cx))
+            .child(self.render_git_diff(theme));
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(theme.background))
+            .border_t_1()
+            .border_color(rgb(theme.border))
+            .child(header)
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_git_changes(&self, theme: WorkbenchTheme, cx: &mut Context<Self>) -> AnyElement {
+        let list = match &self.git_panel.status {
+            GitStatusView::Idle | GitStatusView::Loading => {
+                git_panel_message("正在读取 Git 改动…", theme.muted)
+            }
+            GitStatusView::NotRepository => git_panel_message("此项目不是 Git 仓库", theme.muted),
+            GitStatusView::Stale => {
+                git_panel_message("仓库状态已变化，快照已过期，正在重新读取…", theme.muted)
+            }
+            GitStatusView::Error(error) => {
+                git_panel_message(format!("读取 Git 改动失败：{error}"), theme.error)
+            }
+            GitStatusView::Ready(snapshot) if snapshot.entries.is_empty() => {
+                git_panel_message("没有本地改动", theme.muted)
+            }
+            GitStatusView::Ready(snapshot) => {
+                let mut rows = Vec::new();
+                for group in git_group_order() {
+                    let group_entries = snapshot
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, entry)| entry.group == group)
+                        .collect::<Vec<_>>();
+                    if group_entries.is_empty() {
+                        continue;
+                    }
+                    rows.push(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .h(px(28.))
+                            .px_2()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(12.))
+                            .child("⌄")
+                            .child(git_group_label(group))
+                            .child(
+                                div()
+                                    .ml_auto()
+                                    .text_color(rgb(theme.muted))
+                                    .child(format!("{} files", group_entries.len())),
+                            )
+                            .into_any_element(),
+                    );
+                    for (index, entry) in group_entries {
+                        let selection = git_selection_for(entry);
+                        let selected = self.git_panel.selected.as_ref() == Some(&selection);
+                        let change_letter = git_change_letter(&entry.change);
+                        let change_color = git_change_color(entry, theme);
+                        let display = git_entry_display(entry);
+                        let (name, location) = display;
+                        let rename_from = entry.orig_path.as_deref().map(git_relative_label);
+                        let submodule = entry.is_submodule;
+                        let row = div()
+                            .id(format!("git-change-{index}"))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .h(px(26.))
+                            .px_2()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .when(selected, |row| row.bg(rgb(theme.selected)))
+                            .hover(move |row| row.bg(rgb(theme.hover)))
+                            .child(
+                                div()
+                                    .w(px(14.))
+                                    .text_center()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(change_color))
+                                    .child(change_letter),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().overflow_hidden().text_size(px(12.5)).child(name))
+                                    .child(
+                                        div()
+                                            .overflow_hidden()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(theme.muted))
+                                            .child(location),
+                                    ),
+                            )
+                            .when_some(rename_from, |row, original| {
+                                row.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(theme.muted))
+                                        .child(format!("← {original}")),
+                                )
+                            })
+                            .when(submodule, |row| {
+                                row.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(theme.muted))
+                                        .child("子模块"),
+                                )
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_git_selection(selection.clone(), cx);
+                            }));
+                        rows.push(row.into_any_element());
+                    }
+                }
+                div()
+                    .id("git-changes-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .overflow_scroll()
+                    .children(rows)
+                    .into_any_element()
+            }
+        };
+        let commit_disabled = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .border_t_1()
+            .border_color(rgb(theme.border))
+            .child(
+                div()
+                    .h(px(32.))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(theme.border))
+                    .bg(rgb(theme.raised))
+                    .text_color(rgb(theme.disabled))
+                    .child("提交说明（尚未提供）"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(rgb(theme.muted))
+                            .text_size(px(11.))
+                            .child("须先通过隔离提交安全验证"),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(rgb(theme.border))
+                            .bg(rgb(theme.raised))
+                            .text_color(rgb(theme.disabled))
+                            .text_size(px(11.))
+                            .child("提交（尚未提供）"),
+                    ),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .w(px(360.))
+            .flex_none()
+            .min_h(px(0.))
+            .border_r_1()
+            .border_color(rgb(theme.border))
+            .child(list)
+            .child(commit_disabled)
+            .into_any_element()
+    }
+
+    fn render_git_diff(&self, theme: WorkbenchTheme) -> AnyElement {
+        let selection = self.git_panel.selected.clone();
+        let header =
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .h(px(32.))
+                .flex_none()
+                .px_3()
+                .border_b_1()
+                .border_color(rgb(theme.border))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(match &selection {
+                            Some(selection) => git_relative_label(&selection.path),
+                            None => "Diff".to_owned(),
+                        }),
+                )
+                .when_some(selection.as_ref(), |header, selection| {
+                    header.child(div().text_color(rgb(theme.muted)).text_size(px(12.)).child(
+                        format!(
+                            "{} · {}",
+                            git_group_label(selection.group),
+                            git_diff_base_label(selection.base)
+                        ),
+                    ))
+                });
+        let content = match &self.git_panel.diff {
+            GitDiffView::Empty => git_panel_message("选择左侧改动以查看 Diff", theme.muted),
+            GitDiffView::Loading => git_panel_message("正在读取 Diff…", theme.muted),
+            GitDiffView::Stale => git_panel_message("快照已过期，正在重新读取 Diff…", theme.muted),
+            GitDiffView::Unavailable(reason) => git_panel_message(reason.clone(), theme.muted),
+            GitDiffView::Error(error) => {
+                git_panel_message(format!("读取 Diff 失败：{error}"), theme.error)
+            }
+            GitDiffView::Ready(diff) => match &diff.result {
+                x_idea_git::Diff::Empty => git_panel_message("无文本差异", theme.muted),
+                x_idea_git::Diff::Binary => {
+                    git_panel_message("二进制文件，无法以文本显示", theme.muted)
+                }
+                x_idea_git::Diff::Submodule => {
+                    git_panel_message("子模块变更，当前不支持文本 Diff", theme.muted)
+                }
+                x_idea_git::Diff::Unavailable { reason } => {
+                    git_panel_message(reason.clone(), theme.muted)
+                }
+                x_idea_git::Diff::Text { hunks, truncated } => {
+                    render_git_text_diff(hunks, *truncated, theme)
+                }
+            },
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .overflow_hidden()
+            .bg(rgb(theme.editor))
+            .child(header)
+            .child(content)
+            .into_any_element()
     }
 
     fn render_bottom_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3489,6 +4078,7 @@ impl Workbench {
                         BottomTool::Problems => IconName::TriangleAlert,
                         BottomTool::Build => IconName::Hammer,
                         BottomTool::Terminal => IconName::Terminal,
+                        BottomTool::Git => IconName::GitBranch,
                     })
                     .child(tool.label())
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_bottom_tool(tool, cx)))
@@ -3505,6 +4095,15 @@ impl Workbench {
             PreviewView::Error { .. } => "只读 · 读取失败".to_owned(),
             PreviewView::Deleted => "只读 · 文件已删除".to_owned(),
         };
+        let primary_status = self
+            .tabs
+            .active_path()
+            .and_then(|path| {
+                self.project
+                    .as_ref()
+                    .map(|project| file_breadcrumb(&project.root, path))
+            })
+            .unwrap_or_else(|| self.status.clone());
         div()
             .flex()
             .items_center()
@@ -3516,7 +4115,7 @@ impl Workbench {
             .border_color(rgb(theme.border))
             .text_color(rgb(theme.muted))
             .text_size(px(11.5))
-            .child(self.status.clone())
+            .child(primary_status)
             .child(div().flex_1())
             .child(div().w(px(52.)).child(""))
             .child(div().w(px(1.)).h(px(12.)).bg(rgb(theme.border_strong)))
@@ -3721,7 +4320,11 @@ impl Workbench {
             .flex()
             .size_full()
             .overflow_hidden()
-            .child(left_tool_stripe(theme))
+            .child(left_tool_stripe(
+                theme,
+                self.bottom_tool == Some(BottomTool::Git),
+                cx,
+            ))
             .child(horizontal);
         let vertical = gpui_kit::base::v_resizable("workbench-vertical")
             .on_resize({
@@ -3750,7 +4353,7 @@ impl Workbench {
                     .size_range(px(BOTTOM_HEIGHT_MIN as f32)..px(BOTTOM_HEIGHT_MAX as f32))
                     .fixed()
                     .flex_none()
-                    .child(self.render_bottom_content()),
+                    .child(self.render_bottom_content(cx)),
             );
 
         let root = div()
@@ -3915,7 +4518,26 @@ fn stripe_icon(icon: IconName, active: bool, theme: WorkbenchTheme) -> Div {
         .child(icon)
 }
 
-fn left_tool_stripe(theme: WorkbenchTheme) -> Div {
+fn left_tool_stripe(theme: WorkbenchTheme, git_active: bool, cx: &mut Context<Workbench>) -> Div {
+    let git_button = div()
+        .id("left-tool-git")
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(32.))
+        .h(px(32.))
+        .rounded(px(6.))
+        .cursor_pointer()
+        .text_color(rgb(if git_active { theme.text } else { theme.muted }))
+        .hover(move |button| button.bg(rgb(theme.hover)))
+        .when(git_active, |button| {
+            button
+                .bg(rgb(theme.hover))
+                .border_l_2()
+                .border_color(rgb(theme.accent))
+        })
+        .child(IconName::GitBranch)
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_bottom_tool(BottomTool::Git, cx)));
     div()
         .flex()
         .flex_col()
@@ -3928,9 +4550,11 @@ fn left_tool_stripe(theme: WorkbenchTheme) -> Div {
         .border_r_1()
         .border_color(rgb(theme.border))
         .child(stripe_icon(IconName::Folder, true, theme))
-        .child(stripe_icon(IconName::GitBranch, false, theme))
         .child(stripe_icon(IconName::ListTree, false, theme))
         .child(stripe_icon(IconName::Hammer, false, theme))
+        .child(div().flex_1())
+        .child(git_button)
+        .pb_2()
 }
 
 fn right_tool_stripe(theme: WorkbenchTheme) -> Div {
@@ -4351,6 +4975,245 @@ fn save_project(
     }
 }
 
+fn file_breadcrumb(root: &Path, path: &Path) -> String {
+    let root_name = root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| display_path(root));
+    let mut parts = vec![format!("▣ {root_name}")];
+    if let Ok(relative) = path.strip_prefix(root) {
+        parts.extend(
+            relative
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy().into_owned()),
+        );
+    } else {
+        parts.push(display_path(path));
+    }
+    parts.join("  ›  ")
+}
+
+fn git_panel_message(message: impl Into<SharedString>, color: u32) -> AnyElement {
+    div()
+        .flex()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .p_4()
+        .text_size(px(12.))
+        .text_color(rgb(color))
+        .child(message.into())
+        .into_any_element()
+}
+
+fn git_group_order() -> [x_idea_git::StatusGroup; 4] {
+    [
+        x_idea_git::StatusGroup::Worktree,
+        x_idea_git::StatusGroup::ExternallyStaged,
+        x_idea_git::StatusGroup::Untracked,
+        x_idea_git::StatusGroup::Conflict,
+    ]
+}
+
+fn git_group_label(group: x_idea_git::StatusGroup) -> &'static str {
+    match group {
+        x_idea_git::StatusGroup::Worktree => "工作树改动",
+        x_idea_git::StatusGroup::ExternallyStaged => "外部已暂存",
+        x_idea_git::StatusGroup::Untracked => "未跟踪",
+        x_idea_git::StatusGroup::Conflict => "冲突",
+    }
+}
+
+fn git_diff_base_label(base: x_idea_git::DiffBase) -> &'static str {
+    match base {
+        x_idea_git::DiffBase::HeadToIndex => "HEAD ↔ index",
+        x_idea_git::DiffBase::IndexToWorktree => "index ↔ 工作树",
+        x_idea_git::DiffBase::HeadToWorktree => "HEAD ↔ 工作树",
+    }
+}
+
+fn git_selection_for(entry: &x_idea_git::StatusEntry) -> GitSelection {
+    let base = match entry.group {
+        x_idea_git::StatusGroup::Worktree => x_idea_git::DiffBase::IndexToWorktree,
+        x_idea_git::StatusGroup::ExternallyStaged => x_idea_git::DiffBase::HeadToIndex,
+        x_idea_git::StatusGroup::Untracked | x_idea_git::StatusGroup::Conflict => {
+            x_idea_git::DiffBase::HeadToWorktree
+        }
+    };
+    GitSelection {
+        path: entry.path.clone(),
+        group: entry.group,
+        base,
+    }
+}
+
+fn git_change_letter(change: &x_idea_git::ChangeKind) -> &'static str {
+    match change {
+        x_idea_git::ChangeKind::Added => "A",
+        x_idea_git::ChangeKind::Modified => "M",
+        x_idea_git::ChangeKind::Deleted => "D",
+        x_idea_git::ChangeKind::Renamed => "R",
+        x_idea_git::ChangeKind::Copied => "C",
+        x_idea_git::ChangeKind::TypeChanged => "T",
+        x_idea_git::ChangeKind::Conflict => "U",
+        x_idea_git::ChangeKind::Other => "?",
+    }
+}
+
+fn git_change_color(entry: &x_idea_git::StatusEntry, theme: WorkbenchTheme) -> u32 {
+    match &entry.change {
+        x_idea_git::ChangeKind::Added => theme.diff_added_text,
+        x_idea_git::ChangeKind::Deleted => theme.error,
+        x_idea_git::ChangeKind::Conflict => theme.warning,
+        _ => theme.accent,
+    }
+}
+
+fn git_relative_label(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_owned()
+}
+
+fn git_entry_display(entry: &x_idea_git::StatusEntry) -> (String, String) {
+    let full = git_relative_label(&entry.path);
+    match full.rsplit_once('/') {
+        Some((directory, name)) => (name.to_owned(), directory.to_owned()),
+        None => (full, String::new()),
+    }
+}
+
+fn same_git_metadata(
+    left: &x_idea_git::RepositorySnapshotId,
+    right: &x_idea_git::RepositorySnapshotId,
+) -> bool {
+    left.identity == right.identity
+        && left.head == right.head
+        && left.index_fingerprint == right.index_fingerprint
+        && left.refs == right.refs
+}
+
+fn git_error_text(error: &x_idea_git::Error) -> String {
+    match error {
+        x_idea_git::Error::NotRepository => "非 Git 仓库".to_owned(),
+        x_idea_git::Error::StaleSnapshot => "仓库状态已变化".to_owned(),
+        x_idea_git::Error::Timeout => "Git 命令超时".to_owned(),
+        x_idea_git::Error::OutputLimit => "Git 输出超过上限".to_owned(),
+        x_idea_git::Error::Io(error) => format!("文件系统错误：{error}"),
+        x_idea_git::Error::Git(message) => format!("Git 命令失败：{message}"),
+    }
+}
+
+fn render_git_text_diff(
+    hunks: &[x_idea_git::DiffHunk],
+    truncated: bool,
+    theme: WorkbenchTheme,
+) -> AnyElement {
+    let mut rows = Vec::new();
+    if truncated {
+        rows.push(
+            div()
+                .px_3()
+                .py_1()
+                .bg(rgb(theme.raised))
+                .text_color(rgb(theme.warning))
+                .child("Diff 过大，已截断显示")
+                .into_any_element(),
+        );
+    }
+    for hunk in hunks {
+        rows.push(
+            div()
+                .flex()
+                .items_center()
+                .h(px(24.))
+                .px_2()
+                .bg(rgb(theme.raised))
+                .text_color(rgb(theme.accent))
+                .child(format!(
+                    "@@ -{},{} +{},{} @@",
+                    hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
+                ))
+                .into_any_element(),
+        );
+        for line in &hunk.lines {
+            let (background, foreground, marker) = match &line.kind {
+                x_idea_git::DiffLineKind::Context => (None, theme.text, " "),
+                x_idea_git::DiffLineKind::Added => {
+                    (Some(theme.diff_added_bg), theme.diff_added_text, "+")
+                }
+                x_idea_git::DiffLineKind::Removed => {
+                    (Some(theme.diff_removed_bg), theme.diff_removed_text, "-")
+                }
+                x_idea_git::DiffLineKind::Meta => (None, theme.muted, ""),
+            };
+            let old_line = line
+                .old_line
+                .map(|number| number.to_string())
+                .unwrap_or_default();
+            let new_line = line
+                .new_line
+                .map(|number| number.to_string())
+                .unwrap_or_default();
+            rows.push(
+                div()
+                    .flex()
+                    .items_start()
+                    .min_h(px(22.))
+                    .when_some(background, |row, background| row.bg(rgb(background)))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .w(px(44.))
+                            .flex_none()
+                            .pr_2()
+                            .text_color(rgb(theme.muted))
+                            .child(old_line),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .w(px(44.))
+                            .flex_none()
+                            .pr_2()
+                            .text_color(rgb(theme.muted))
+                            .child(new_line),
+                    )
+                    .child(
+                        div()
+                            .w(px(18.))
+                            .flex_none()
+                            .text_color(rgb(foreground))
+                            .child(marker),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .whitespace_nowrap()
+                            .text_color(rgb(foreground))
+                            .child(line.text.clone()),
+                    )
+                    .into_any_element(),
+            );
+        }
+    }
+    div()
+        .id("git-diff-scroll")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.))
+        .overflow_scroll()
+        .font_family("Menlo")
+        .text_size(px(12.))
+        .children(rows)
+        .into_any_element()
+}
+
 fn branch_label(result: Result<x_idea_git::Head, x_idea_git::Error>) -> Option<String> {
     match result {
         Ok(head) => match head {
@@ -4364,6 +5227,111 @@ fn branch_label(result: Result<x_idea_git::Head, x_idea_git::Error>) -> Option<S
         },
         Err(x_idea_git::Error::NotRepository) => None,
         Err(_) => Some("Git 状态不可用".to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod git_panel_tests {
+    use super::{
+        GitDiffView, GitPanelState, GitSelection, file_breadcrumb, git_diff_base_label,
+        git_group_label, git_group_order, git_selection_for, same_git_metadata,
+    };
+    use std::path::{Path, PathBuf};
+
+    fn entry(
+        path: &str,
+        group: x_idea_git::StatusGroup,
+        change: x_idea_git::ChangeKind,
+    ) -> x_idea_git::StatusEntry {
+        x_idea_git::StatusEntry {
+            path: PathBuf::from(path),
+            orig_path: None,
+            group,
+            change,
+            is_submodule: false,
+        }
+    }
+
+    #[test]
+    fn readonly_groups_show_real_git_state_without_fake_changelist() {
+        assert_eq!(git_group_label(git_group_order()[0]), "工作树改动");
+        assert_eq!(git_group_label(git_group_order()[1]), "外部已暂存");
+        assert_eq!(git_group_label(git_group_order()[2]), "未跟踪");
+        assert_eq!(git_group_label(git_group_order()[3]), "冲突");
+        let staged = entry(
+            "pom.xml",
+            x_idea_git::StatusGroup::ExternallyStaged,
+            x_idea_git::ChangeKind::Modified,
+        );
+        let unstaged = entry(
+            "pom.xml",
+            x_idea_git::StatusGroup::Worktree,
+            x_idea_git::ChangeKind::Modified,
+        );
+        assert_eq!(
+            git_selection_for(&staged).base,
+            x_idea_git::DiffBase::HeadToIndex
+        );
+        assert_eq!(
+            git_selection_for(&unstaged).base,
+            x_idea_git::DiffBase::IndexToWorktree
+        );
+        assert_eq!(
+            git_diff_base_label(x_idea_git::DiffBase::HeadToWorktree),
+            "HEAD ↔ 工作树"
+        );
+    }
+
+    #[test]
+    fn diff_must_match_status_metadata_but_not_request_epoch() {
+        let identity = x_idea_git::RepositoryIdentity {
+            common_dir: PathBuf::from("/repo/.git"),
+            git_dir: PathBuf::from("/repo/.git"),
+            worktree: PathBuf::from("/repo"),
+        };
+        let make = |epoch, fingerprint| x_idea_git::RepositorySnapshotId {
+            identity: identity.clone(),
+            head: x_idea_git::Head::Unborn {
+                reference: "refs/heads/main".to_owned(),
+            },
+            index_fingerprint: Some(fingerprint),
+            refs: Vec::new(),
+            read_epoch: epoch,
+        };
+        assert!(same_git_metadata(&make(1, [1; 32]), &make(2, [1; 32])));
+        assert!(!same_git_metadata(&make(1, [1; 32]), &make(2, [2; 32])));
+    }
+
+    #[test]
+    fn project_release_invalidates_git_requests_and_clears_selection() {
+        let mut panel = GitPanelState::default();
+        panel.selected = Some(GitSelection {
+            path: PathBuf::from("file.txt"),
+            group: x_idea_git::StatusGroup::Worktree,
+            base: x_idea_git::DiffBase::IndexToWorktree,
+        });
+        panel.status_in_flight = true;
+        panel.diff_in_flight = true;
+        panel.diff_request = 3;
+        let previous_epoch = panel.epoch;
+        panel.reset();
+        assert_ne!(panel.epoch, previous_epoch);
+        assert!(!panel.status_in_flight);
+        assert!(!panel.diff_in_flight);
+        assert!(panel.selected.is_none());
+        assert!(matches!(panel.diff, GitDiffView::Empty));
+    }
+
+    #[test]
+    fn status_bar_breadcrumb_contains_no_branch_or_change_count() {
+        let root = Path::new("work").join("project");
+        let file = root.join("src").join("main.rs");
+        let breadcrumb = file_breadcrumb(&root, &file);
+        assert!(breadcrumb.contains("project"));
+        assert!(breadcrumb.contains("src"));
+        assert!(breadcrumb.contains("main.rs"));
+        assert!(!breadcrumb.contains("master"));
+        assert!(!breadcrumb.contains("files"));
     }
 }
 
