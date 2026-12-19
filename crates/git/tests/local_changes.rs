@@ -878,3 +878,144 @@ fn outside_a_repository_there_is_no_status_or_diff() {
         Err(Error::NotRepository)
     ));
 }
+
+#[test]
+fn read_only_status_and_diff_leave_index_and_worktree_untouched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init(&repo);
+    write(&repo, "file.txt", "one\n");
+    commit_all(&repo, "initial");
+    write(&repo, "file.txt", "two\n");
+    write(&repo, "new.txt", "untracked\n");
+
+    let index_path = repo.join(".git/index");
+    let index_before = fs::read(&index_path).unwrap();
+    let worktree_before = fs::read(repo.join("file.txt")).unwrap();
+    let untracked_before = fs::read(repo.join("new.txt")).unwrap();
+
+    let current = status(&repo).unwrap();
+    assert_eq!(entries_for(&current, "file.txt").len(), 1);
+    let staged = diff(&repo, DiffBase::HeadToIndex, "file.txt").unwrap();
+    assert!(matches!(staged.result, Diff::Empty));
+    let unstaged = diff(&repo, DiffBase::IndexToWorktree, "file.txt").unwrap();
+    assert_eq!(texts(&unstaged.result), vec!["one", "two"]);
+    let untracked = diff(&repo, DiffBase::HeadToWorktree, "new.txt").unwrap();
+    assert_eq!(texts(&untracked.result), vec!["untracked"]);
+
+    assert_eq!(fs::read(&index_path).unwrap(), index_before);
+    assert_eq!(fs::read(repo.join("file.txt")).unwrap(), worktree_before);
+    assert_eq!(fs::read(repo.join("new.txt")).unwrap(), untracked_before);
+}
+
+#[test]
+fn oversized_untracked_text_is_truncated_and_reported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init(&repo);
+    let content = "line of text\n".repeat(100_000);
+    write(&repo, "large.txt", &content);
+
+    let current = status(&repo).unwrap();
+    assert_eq!(
+        entries_for(&current, "large.txt")[0].group,
+        StatusGroup::Untracked
+    );
+    let changed = diff(&repo, DiffBase::HeadToWorktree, "large.txt").unwrap();
+    match changed.result {
+        Diff::Text { hunks, truncated } => {
+            assert!(truncated);
+            assert_eq!(hunks.len(), 1);
+            assert!(hunks[0].new_lines > 0);
+            assert!(
+                hunks[0]
+                    .lines
+                    .iter()
+                    .all(|line| line.kind != DiffLineKind::Meta)
+            );
+        }
+        other => panic!("expected truncated text diff, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn tracked_symlink_target_change_does_not_follow_the_target() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init(&repo);
+    write(&repo, "d1/file.txt", "first directory\n");
+    write(&repo, "d2/file.txt", "second directory\n");
+    symlink("d1", repo.join("link")).unwrap();
+    commit_all(&repo, "initial");
+
+    fs::remove_file(repo.join("link")).unwrap();
+    symlink("d2", repo.join("link")).unwrap();
+
+    let current = status(&repo).unwrap();
+    let entries = entries_for(&current, "link");
+    assert_eq!(entries.len(), 1, "{:?}", current.entries);
+    assert_eq!(entries[0].group, StatusGroup::Worktree);
+    let changed = diff(&repo, DiffBase::IndexToWorktree, "link").unwrap();
+    let lines = texts(&changed.result);
+    assert!(lines.iter().any(|line| line == "d1"));
+    assert!(lines.iter().any(|line| line == "d2"));
+}
+
+#[cfg(unix)]
+#[test]
+fn mode_only_change_is_structured_unavailable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init(&repo);
+    write(&repo, "script.sh", "echo hello\n");
+    commit_all(&repo, "initial");
+    let path = repo.join("script.sh");
+    let mut permissions = fs::metadata(&path).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&path, permissions).unwrap();
+
+    let current = status(&repo).unwrap();
+    let entries = entries_for(&current, "script.sh");
+    assert_eq!(entries.len(), 1, "{:?}", current.entries);
+    assert_eq!(entries[0].group, StatusGroup::Worktree);
+    let changed = diff(&repo, DiffBase::IndexToWorktree, "script.sh").unwrap();
+    assert!(matches!(changed.result, Diff::Unavailable { .. }));
+}
+
+#[test]
+fn detached_head_and_linked_worktree_status_and_diff_work() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let linked = tmp.path().join("linked");
+    init(&repo);
+    write(&repo, "file.txt", "one\n");
+    commit_all(&repo, "initial");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "linked-branch",
+            linked.to_str().unwrap(),
+        ],
+    );
+    write(&linked, "file.txt", "linked\n");
+
+    let linked_status = status(&linked).unwrap();
+    assert_eq!(entries_for(&linked_status, "file.txt").len(), 1);
+    let linked_diff = diff(&linked, DiffBase::IndexToWorktree, "file.txt").unwrap();
+    assert_eq!(texts(&linked_diff.result), vec!["one", "linked"]);
+
+    git(&repo, &["checkout", "--detach"]);
+    write(&repo, "file.txt", "detached\n");
+    let detached_status = status(&repo).unwrap();
+    assert_eq!(entries_for(&detached_status, "file.txt").len(), 1);
+    let detached_diff = diff(&repo, DiffBase::HeadToWorktree, "file.txt").unwrap();
+    assert_eq!(texts(&detached_diff.result), vec!["one", "detached"]);
+}

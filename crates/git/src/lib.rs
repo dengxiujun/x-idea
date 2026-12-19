@@ -29,6 +29,7 @@ pub enum Error {
     Git(String),
     Timeout,
     OutputLimit,
+    ContentLimit,
     StaleSnapshot,
 }
 impl From<io::Error> for Error {
@@ -180,7 +181,13 @@ pub(crate) fn same_metadata(left: &RepositorySnapshotId, right: &RepositorySnaps
         && left.index_fingerprint == right.index_fingerprint
         && left.refs == right.refs
 }
+const MAX_WORKTREE_FINGERPRINT_BYTES: u64 = 16 * 1024 * 1024;
+
 fn fingerprint(path: &Path) -> Result<Option<[u8; 32]>, Error> {
+    fingerprint_limited(path, u64::MAX)
+}
+
+fn fingerprint_limited(path: &Path, limit: u64) -> Result<Option<[u8; 32]>, Error> {
     use io::Read;
     use sha2::{Digest, Sha256};
     let mut f = match fs::File::open(path) {
@@ -188,16 +195,43 @@ fn fingerprint(path: &Path) -> Result<Option<[u8; 32]>, Error> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
+    if f.metadata()?.len() > limit {
+        return Err(Error::ContentLimit);
+    }
     let mut hash = Sha256::new();
     let mut buf = [0u8; 8192];
+    let mut total = 0u64;
     loop {
         let n = f.read(&mut buf)?;
         if n == 0 {
             break;
         }
+        total = total.saturating_add(n as u64);
+        if total > limit {
+            return Err(Error::ContentLimit);
+        }
         hash.update(&buf[..n]);
     }
     Ok(Some(hash.finalize().into()))
+}
+
+/// Content version for a regular worktree file with a bounded read budget.
+pub(crate) fn worktree_file_fingerprint(path: &Path) -> Result<Option<[u8; 32]>, Error> {
+    fingerprint_limited(path, MAX_WORKTREE_FINGERPRINT_BYTES)
+}
+
+/// Git models a symlink as a blob containing its target path; never follow it while hashing.
+pub(crate) fn symlink_fingerprint(path: &Path) -> Result<Option<[u8; 32]>, Error> {
+    use sha2::{Digest, Sha256};
+    match fs::read_link(path) {
+        Ok(target) => {
+            let mut hash = Sha256::new();
+            hash.update(target.as_os_str().as_encoded_bytes());
+            Ok(Some(hash.finalize().into()))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 fn read_head(root: &Path) -> Result<Head, Error> {
     let (sym_ok, sym) = git(root, &["symbolic-ref", "-q", "HEAD"])?;

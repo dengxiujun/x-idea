@@ -3,7 +3,8 @@
 //! Grouping is by real Git state only; no change list ownership is implied.
 //! Nothing is written to the index or the worktree.
 use crate::{
-    Error, RETRIES, RepositorySnapshotId, fingerprint, git, os_path, same_metadata, snapshot,
+    Error, RETRIES, RepositorySnapshotId, git, os_path, same_metadata, snapshot,
+    symlink_fingerprint, worktree_file_fingerprint,
 };
 use std::{
     fs, io,
@@ -244,8 +245,12 @@ fn worktree_content(path: &Path) -> Result<WorktreeContent, Error> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(WorktreeContent::Missing),
         Err(error) => Err(error.into()),
+        Ok(metadata) if metadata.file_type().is_symlink() => Ok(match symlink_fingerprint(path)? {
+            Some(hash) => WorktreeContent::File(hash),
+            None => WorktreeContent::Missing,
+        }),
         Ok(metadata) if metadata.is_dir() => Ok(WorktreeContent::Directory),
-        Ok(_) => Ok(match fingerprint(path)? {
+        Ok(_) => Ok(match worktree_file_fingerprint(path)? {
             Some(hash) => WorktreeContent::File(hash),
             None => WorktreeContent::Missing,
         }),

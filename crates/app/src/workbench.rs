@@ -229,6 +229,7 @@ struct GitPanelState {
     diff_request: u64,
     diff_in_flight: bool,
     diff: GitDiffView,
+    refresh_diff_requested: bool,
     collapsed_groups: [bool; 4],
 }
 
@@ -243,6 +244,7 @@ impl Default for GitPanelState {
             diff_request: 0,
             diff_in_flight: false,
             diff: GitDiffView::Empty,
+            refresh_diff_requested: false,
             collapsed_groups: [false; 4],
         }
     }
@@ -478,6 +480,7 @@ impl Workbench {
             crate::menus::install(cx, workbench.menu_scope());
             workbench.refresh_branch(cx);
             if workbench.bottom_tool == Some(BottomTool::Git) {
+                workbench.git_panel.refresh_diff_requested = true;
                 workbench.refresh_git_status(cx);
             }
         });
@@ -955,8 +958,11 @@ impl Workbench {
     fn start_branch_refresh(&mut self, cx: &mut Context<Self>) {
         let generation = self.branch_refresh.epoch;
         self.branch_refresh_task = Some(cx.spawn(async move |this, cx| {
+            let mut git_tick = 0u8;
             loop {
                 smol::Timer::after(Duration::from_secs(2)).await;
+                let tick = git_tick;
+                git_tick = (git_tick + 1) % 3;
                 let alive = this.update(cx, |workbench, cx| {
                     if !workbench.branch_refresh.is_current(generation)
                         || workbench.project.is_none()
@@ -964,7 +970,7 @@ impl Workbench {
                         return false;
                     }
                     workbench.refresh_branch(cx);
-                    if workbench.bottom_tool == Some(BottomTool::Git) {
+                    if workbench.bottom_tool == Some(BottomTool::Git) && tick == 0 {
                         workbench.refresh_git_status(cx);
                     }
                     true
@@ -1001,6 +1007,10 @@ impl Workbench {
                 }
                 if project.branch != branch {
                     project.branch = branch;
+                    if workbench.bottom_tool == Some(BottomTool::Git) {
+                        workbench.git_panel.refresh_diff_requested = true;
+                        workbench.request_git_status(true, cx);
+                    }
                     cx.notify();
                 }
             });
@@ -1025,6 +1035,9 @@ impl Workbench {
         let request = self.git_panel.status_request;
         let epoch = self.git_panel.epoch;
         self.git_panel.status_in_flight = true;
+        if force {
+            self.git_panel.refresh_diff_requested = true;
+        }
         if !matches!(&self.git_panel.status, GitStatusView::Ready(_)) {
             self.git_panel.status = GitStatusView::Loading;
         }
@@ -1078,11 +1091,30 @@ impl Workbench {
                 {
                     self.git_panel.selected = Some(git_selection_for(entry));
                 }
+                if self
+                    .git_panel
+                    .selected
+                    .as_ref()
+                    .is_some_and(|selection| selection.group == x_idea_git::StatusGroup::Conflict)
+                {
+                    self.git_panel.diff = GitDiffView::Unavailable(
+                        "冲突项暂不显示文本 Diff；请先解决冲突".to_owned(),
+                    );
+                }
                 let entries_changed =
                     previous_entries.as_deref() != Some(snapshot.entries.as_slice());
+                let refresh_requested = std::mem::take(&mut self.git_panel.refresh_diff_requested);
+                let diff_missing = self.git_panel.selected.as_ref().is_some_and(|selection| {
+                    !matches!(
+                        &self.git_panel.diff,
+                        GitDiffView::Ready(diff)
+                            if diff.path == selection.path && diff.base == selection.base
+                    )
+                });
                 self.git_panel.status = GitStatusView::Ready(snapshot);
                 if self.git_panel.selected.is_some()
-                    && (entries_changed || !self.git_panel.diff_in_flight)
+                    && !self.git_panel.diff_in_flight
+                    && (entries_changed || refresh_requested || diff_missing)
                 {
                     self.refresh_git_diff(cx);
                 }
@@ -1100,6 +1132,7 @@ impl Workbench {
                 self.git_panel.clear_selection();
             }
         }
+        cx.notify();
     }
 
     fn toggle_git_group(&mut self, group: x_idea_git::StatusGroup, cx: &mut Context<Self>) {
@@ -1118,10 +1151,12 @@ impl Workbench {
         if selection.group == x_idea_git::StatusGroup::Conflict {
             self.git_panel.diff =
                 GitDiffView::Unavailable("冲突项暂不显示文本 Diff；请先解决冲突".to_owned());
+            cx.notify();
             return;
         }
         self.git_panel.diff = GitDiffView::Loading;
         self.refresh_git_diff(cx);
+        cx.notify();
     }
 
     fn refresh_git_diff(&mut self, cx: &mut Context<Self>) {
@@ -1191,6 +1226,7 @@ impl Workbench {
                         workbench.git_panel.diff = GitDiffView::Error(git_error_text(&error));
                     }
                 }
+                cx.notify();
             });
         })
         .detach();
@@ -1282,6 +1318,7 @@ impl Workbench {
         self.reload_directories(directories.into_iter().collect(), cx);
         self.reload_preview_if_needed(&batch.paths, batch.needs_full_refresh, cx);
         if self.bottom_tool == Some(BottomTool::Git) {
+            self.git_panel.refresh_diff_requested = true;
             self.refresh_git_status(cx);
         }
     }
@@ -4114,15 +4151,20 @@ impl Workbench {
             PreviewView::Error { .. } => "只读 · 读取失败".to_owned(),
             PreviewView::Deleted => "只读 · 文件已删除".to_owned(),
         };
-        let primary_status = self
-            .tabs
-            .active_path()
+        let active_file = self.tabs.active_path();
+        let primary_status = active_file
             .and_then(|path| {
                 self.project
                     .as_ref()
                     .map(|project| file_breadcrumb(&project.root, path))
             })
             .unwrap_or_else(|| self.status.clone());
+        let status_notice = active_file.and_then(|_| {
+            (self.status.contains("失败")
+                || self.status.contains("警告")
+                || self.status.contains("无法"))
+            .then(|| self.status.clone())
+        });
         div()
             .flex()
             .items_center()
@@ -4136,6 +4178,21 @@ impl Workbench {
             .text_size(px(11.5))
             .child(primary_status)
             .child(div().flex_1())
+            .when_some(status_notice, |bar, notice| {
+                let color = if notice.contains("失败") || notice.contains("无法") {
+                    theme.error
+                } else {
+                    theme.warning
+                };
+                bar.child(
+                    div()
+                        .max_w(px(420.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_color(rgb(color))
+                        .child(notice),
+                )
+            })
             .child(div().w(px(52.)).child(""))
             .child(div().w(px(1.)).h(px(12.)).bg(rgb(theme.border_strong)))
             .child(preview_status)
@@ -5128,6 +5185,7 @@ fn git_error_text(error: &x_idea_git::Error) -> String {
         x_idea_git::Error::StaleSnapshot => "仓库状态已变化".to_owned(),
         x_idea_git::Error::Timeout => "Git 命令超时".to_owned(),
         x_idea_git::Error::OutputLimit => "Git 输出超过上限".to_owned(),
+        x_idea_git::Error::ContentLimit => "文件过大，无法校验内容版本".to_owned(),
         x_idea_git::Error::Io(error) => format!("文件系统错误：{error}"),
         x_idea_git::Error::Git(message) => format!("Git 命令失败：{message}"),
     }
@@ -5332,15 +5390,17 @@ mod git_panel_tests {
 
     #[test]
     fn project_release_invalidates_git_requests_and_clears_selection() {
-        let mut panel = GitPanelState::default();
-        panel.selected = Some(GitSelection {
-            path: PathBuf::from("file.txt"),
-            group: x_idea_git::StatusGroup::Worktree,
-            base: x_idea_git::DiffBase::IndexToWorktree,
-        });
-        panel.status_in_flight = true;
-        panel.diff_in_flight = true;
-        panel.diff_request = 3;
+        let mut panel = GitPanelState {
+            selected: Some(GitSelection {
+                path: PathBuf::from("file.txt"),
+                group: x_idea_git::StatusGroup::Worktree,
+                base: x_idea_git::DiffBase::IndexToWorktree,
+            }),
+            status_in_flight: true,
+            diff_in_flight: true,
+            diff_request: 3,
+            ..GitPanelState::default()
+        };
         let previous_epoch = panel.epoch;
         panel.reset();
         assert_ne!(panel.epoch, previous_epoch);

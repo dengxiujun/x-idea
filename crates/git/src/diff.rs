@@ -4,8 +4,8 @@
 //! worktree. Binary content, submodules, conflicts and directories are reported as
 //! structured results instead of forged text.
 use crate::{
-    Error, Head, RETRIES, RepositorySnapshotId, fingerprint, git_os, os_path, same_metadata,
-    snapshot,
+    Error, Head, RETRIES, RepositorySnapshotId, git_os, os_path, same_metadata, snapshot,
+    symlink_fingerprint, worktree_file_fingerprint,
 };
 use std::{
     ffi::OsStr,
@@ -114,8 +114,9 @@ pub fn diff(
 
 fn worktree_fingerprint(path: &Path) -> Result<Option<[u8; 32]>, Error> {
     match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => symlink_fingerprint(path),
         Ok(metadata) if metadata.is_dir() => Ok(None),
-        Ok(_) => fingerprint(path),
+        Ok(_) => worktree_file_fingerprint(path),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
