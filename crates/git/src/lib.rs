@@ -1,4 +1,7 @@
-//! Synchronous, read-only Git discovery. Call from a background executor, never a UI thread.
+//! Git repository metadata and the existing project-settings exclude operation.
+//! Synchronous APIs must be called from a background executor, never the UI thread.
+mod settings;
+pub use settings::{ExcludeOutcome, GitSettingsError, ensure_project_settings_excluded};
 use std::{
     fs, io,
     path::{Path, PathBuf},

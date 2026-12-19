@@ -742,7 +742,19 @@ impl Workbench {
                     .map_err(|error| error.to_string())?,
             );
             let root = project.root().as_path().to_path_buf();
-            let branch = project.current_git_branch().ok().flatten();
+            let branch = match x_idea_git::snapshot(&root) {
+                Ok(snapshot) => match snapshot.id.head {
+                    x_idea_git::Head::Attached { reference, .. }
+                    | x_idea_git::Head::Unborn { reference } => reference
+                        .strip_prefix("refs/heads/")
+                        .map(str::to_owned),
+                    x_idea_git::Head::Detached { object } => {
+                        Some(format!("游离 HEAD · {}", &object[..object.len().min(7)]))
+                    }
+                },
+                Err(x_idea_git::Error::NotRepository) => None,
+                Err(_) => Some("Git 状态不可用".to_owned()),
+            };
             // Start watching before the first snapshot so changes made during the initial read
             // are either observed here or queued for the consumer.
             let watcher = WorkspaceWatcher::start(&root).map_err(|error| error.to_string())?;
@@ -4251,7 +4263,7 @@ fn save_project(
     let Some(root) = project_root else {
         return Err("未打开项目".to_owned());
     };
-    match crate::git_settings::ensure_project_settings_excluded(root) {
+    match x_idea_git::ensure_project_settings_excluded(root) {
         Ok(_) => store.save(settings).map_err(|error| error.to_string()),
         Err(error) => Err(format!("无法确保 .x-idea/ 不被提交：{error}")),
     }

@@ -2,7 +2,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use crate::{git, git_path};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const PROJECT_SETTINGS_EXCLUDE: &str = ".x-idea/";
@@ -19,22 +19,15 @@ pub fn ensure_project_settings_excluded(
     project_root: impl AsRef<Path>,
 ) -> Result<ExcludeOutcome, GitSettingsError> {
     let root = project_root.as_ref();
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args([
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-path",
-            "info/exclude",
-        ])
-        .output()
-        .map_err(GitSettingsError::GitUnavailable)?;
-    if !output.status.success() {
+    let (ok, output) = git(
+        root,
+        &["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"],
+    )
+    .map_err(GitSettingsError::GitService)?;
+    if !ok {
         return Ok(ExcludeOutcome::NotRepository);
     }
-    let text = String::from_utf8(output.stdout).map_err(GitSettingsError::InvalidGitOutput)?;
-    let exclude_path = PathBuf::from(text.trim());
+    let exclude_path = git_path(output).map_err(GitSettingsError::GitService)?;
     let existing = match fs::read_to_string(&exclude_path) {
         Ok(existing) => existing,
         Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
@@ -148,18 +141,14 @@ fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
 
 #[derive(Debug)]
 pub enum GitSettingsError {
-    GitUnavailable(io::Error),
-    InvalidGitOutput(std::string::FromUtf8Error),
+    GitService(crate::Error),
     Io { path: PathBuf, source: io::Error },
 }
 
 impl fmt::Display for GitSettingsError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::GitUnavailable(error) => write!(formatter, "git is unavailable: {error}"),
-            Self::InvalidGitOutput(error) => {
-                write!(formatter, "git returned invalid output: {error}")
-            }
+            Self::GitService(error) => write!(formatter, "git service: {error:?}"),
             Self::Io { path, source } => write!(formatter, "{}: {source}", path.display()),
         }
     }
@@ -171,6 +160,7 @@ impl std::error::Error for GitSettingsError {}
 mod tests {
     use super::*;
     use tempfile::tempdir;
+    use std::process::Command;
 
     #[test]
     fn adds_project_settings_to_local_git_exclude_once() {
