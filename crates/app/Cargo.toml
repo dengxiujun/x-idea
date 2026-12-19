@@ -8,6 +8,3 @@ gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pr
 smol = "2"
 x-idea-workspace = { path = "../workspace" }
 x-idea-git = { path = "../git" }
-
-[dev-dependencies]
-tempfile = "3"

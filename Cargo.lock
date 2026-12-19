@@ -8211,7 +8211,6 @@ version = "0.1.0"
 dependencies = [
  "gpui-kit",
  "smol",
- "tempfile",
  "x-idea-git",
  "x-idea-workspace",
 ]
@@ -8220,6 +8219,7 @@ dependencies = [
 name = "x-idea-git"
 version = "0.1.0"
 dependencies = [
+ "sha2 0.10.9",
  "tempfile",
 ]
 

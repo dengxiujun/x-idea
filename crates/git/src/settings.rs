@@ -1,8 +1,8 @@
+use crate::{git, git_path};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use crate::{git, git_path};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const PROJECT_SETTINGS_EXCLUDE: &str = ".x-idea/";
@@ -21,7 +21,12 @@ pub fn ensure_project_settings_excluded(
     let root = project_root.as_ref();
     let (ok, output) = git(
         root,
-        &["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"],
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "info/exclude",
+        ],
     )
     .map_err(GitSettingsError::GitService)?;
     if !ok {
@@ -159,8 +164,8 @@ impl std::error::Error for GitSettingsError {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::tempdir;
     use std::process::Command;
+    use tempfile::tempdir;
 
     #[test]
     fn adds_project_settings_to_local_git_exclude_once() {

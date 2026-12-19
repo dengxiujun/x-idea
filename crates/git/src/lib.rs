@@ -6,6 +6,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -13,6 +14,7 @@ use std::{
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_OUTPUT: u64 = 8 * 1024 * 1024;
 const RETRIES: usize = 3;
+static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug)]
 pub enum Error {
@@ -50,7 +52,7 @@ pub struct Reference {
 pub struct RepositorySnapshotId {
     pub identity: RepositoryIdentity,
     pub head: Head,
-    pub index_fingerprint: Option<u64>,
+    pub index_fingerprint: Option<[u8; 32]>,
     pub refs: Vec<Reference>,
     /// Read epoch local to this request; no worktree consistency is implied.
     pub read_epoch: u64,
@@ -68,11 +70,16 @@ fn git(root: &Path, args: &[&str]) -> Result<(bool, Vec<u8>), Error> {
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    // Drain concurrently to avoid a full pipe blocking the child. Enforce an output budget.
     let mut stdout = child.stdout.take().unwrap();
     let reader = thread::spawn(move || {
         use io::Read;
@@ -84,7 +91,8 @@ fn git(root: &Path, args: &[&str]) -> Result<(bool, Vec<u8>), Error> {
                 break;
             }
             if data.len() as u64 <= MAX_OUTPUT {
-                data.extend_from_slice(&buf[..n]);
+                let remaining = (MAX_OUTPUT + 1 - data.len() as u64) as usize;
+                data.extend_from_slice(&buf[..n.min(remaining)]);
             }
         }
         Ok::<_, io::Error>(data)
@@ -144,28 +152,27 @@ fn git_path(bytes: Vec<u8>) -> Result<PathBuf, Error> {
     Ok(PathBuf::from(
         String::from_utf8(bytes)
             .map_err(|_| Error::Git("invalid path".into()))?
-            .trim(),
+            .trim_end_matches(['\r', '\n']),
     ))
 }
-fn fingerprint(path: &Path) -> Result<Option<u64>, Error> {
+fn fingerprint(path: &Path) -> Result<Option<[u8; 32]>, Error> {
     use io::Read;
+    use sha2::{Digest, Sha256};
     let mut f = match fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let mut hash = 0xcbf29ce484222325u64;
+    let mut hash = Sha256::new();
     let mut buf = [0u8; 8192];
     loop {
         let n = f.read(&mut buf)?;
         if n == 0 {
             break;
         }
-        for b in &buf[..n] {
-            hash = (hash ^ u64::from(*b)).wrapping_mul(0x100000001b3);
-        }
+        hash.update(&buf[..n]);
     }
-    Ok(Some(hash))
+    Ok(Some(hash.finalize().into()))
 }
 fn read(
     root: &Path,
@@ -217,7 +224,11 @@ fn read(
             object: object.into(),
         });
     }
-    let index_path = git_path(git(root, &["rev-parse", "--git-path", "index"])?.1)?;
+    let (index_ok, index_output) = git(root, &["rev-parse", "--git-path", "index"])?;
+    if !index_ok {
+        return Err(Error::Git("cannot resolve index path".into()));
+    }
+    let index_path = git_path(index_output)?;
     let index_path = if index_path.is_absolute() {
         index_path
     } else {
@@ -244,7 +255,14 @@ pub fn snapshot(root: impl AsRef<Path>) -> Result<RepositorySnapshot, Error> {
     }
     let (ok, inside) = git(root, &["rev-parse", "--is-inside-work-tree"])?;
     if !ok || inside != b"true\n" {
-        return Err(Error::NotRepository);
+        let has_git_marker = root
+            .ancestors()
+            .any(|dir| fs::symlink_metadata(dir.join(".git")).is_ok());
+        return Err(if has_git_marker {
+            Error::Git("cannot read repository metadata".into())
+        } else {
+            Error::NotRepository
+        });
     }
     let identity = RepositoryIdentity {
         worktree: directory(root, &["rev-parse", "--show-toplevel"])?,
@@ -254,9 +272,10 @@ pub fn snapshot(root: impl AsRef<Path>) -> Result<RepositorySnapshot, Error> {
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
         )?,
     };
-    for epoch in 1..=RETRIES {
-        let first = read(root, identity.clone(), epoch as u64)?;
-        let end = read(root, identity.clone(), epoch as u64)?;
+    let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
+    for _ in 0..RETRIES {
+        let first = read(root, identity.clone(), epoch)?;
+        let end = read(root, identity.clone(), epoch)?;
         if first == end {
             return Ok(end);
         }

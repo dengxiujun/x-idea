@@ -745,9 +745,9 @@ impl Workbench {
             let branch = match x_idea_git::snapshot(&root) {
                 Ok(snapshot) => match snapshot.id.head {
                     x_idea_git::Head::Attached { reference, .. }
-                    | x_idea_git::Head::Unborn { reference } => reference
-                        .strip_prefix("refs/heads/")
-                        .map(str::to_owned),
+                    | x_idea_git::Head::Unborn { reference } => {
+                        reference.strip_prefix("refs/heads/").map(str::to_owned)
+                    }
                     x_idea_git::Head::Detached { object } => {
                         Some(format!("游离 HEAD · {}", &object[..object.len().min(7)]))
                     }
