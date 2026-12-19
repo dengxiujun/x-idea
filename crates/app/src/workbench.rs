@@ -229,6 +229,7 @@ struct GitPanelState {
     diff_request: u64,
     diff_in_flight: bool,
     diff: GitDiffView,
+    collapsed_groups: [bool; 4],
 }
 
 impl Default for GitPanelState {
@@ -242,6 +243,7 @@ impl Default for GitPanelState {
             diff_request: 0,
             diff_in_flight: false,
             diff: GitDiffView::Empty,
+            collapsed_groups: [false; 4],
         }
     }
 }
@@ -1098,6 +1100,12 @@ impl Workbench {
                 self.git_panel.clear_selection();
             }
         }
+    }
+
+    fn toggle_git_group(&mut self, group: x_idea_git::StatusGroup, cx: &mut Context<Self>) {
+        let index = git_group_index(group);
+        self.git_panel.collapsed_groups[index] = !self.git_panel.collapsed_groups[index];
+        cx.notify();
     }
 
     fn select_git_selection(&mut self, selection: GitSelection, cx: &mut Context<Self>) {
@@ -3822,25 +3830,36 @@ impl Workbench {
                     if group_entries.is_empty() {
                         continue;
                     }
+                    let collapsed = self.git_panel.collapsed_groups[git_group_index(group)];
                     rows.push(
                         div()
+                            .id(format!("git-group-{}", git_group_index(group)))
                             .flex()
                             .items_center()
                             .gap_2()
                             .h(px(28.))
                             .px_2()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(move |row| row.bg(rgb(theme.hover)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_size(px(12.))
-                            .child("⌄")
+                            .child(if collapsed { "›" } else { "⌄" })
                             .child(git_group_label(group))
                             .child(
                                 div()
                                     .ml_auto()
                                     .text_color(rgb(theme.muted))
-                                    .child(format!("{} files", group_entries.len())),
+                                    .child(format!("{} 项", group_entries.len())),
                             )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_git_group(group, cx);
+                            }))
                             .into_any_element(),
                     );
+                    if collapsed {
+                        continue;
+                    }
                     for (index, entry) in group_entries {
                         let selection = git_selection_for(entry);
                         let selected = self.git_panel.selected.as_ref() == Some(&selection);
@@ -5013,6 +5032,15 @@ fn git_group_order() -> [x_idea_git::StatusGroup; 4] {
         x_idea_git::StatusGroup::Untracked,
         x_idea_git::StatusGroup::Conflict,
     ]
+}
+
+fn git_group_index(group: x_idea_git::StatusGroup) -> usize {
+    match group {
+        x_idea_git::StatusGroup::Worktree => 0,
+        x_idea_git::StatusGroup::ExternallyStaged => 1,
+        x_idea_git::StatusGroup::Untracked => 2,
+        x_idea_git::StatusGroup::Conflict => 3,
+    }
 }
 
 fn git_group_label(group: x_idea_git::StatusGroup) -> &'static str {
