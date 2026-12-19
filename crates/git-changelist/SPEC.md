@@ -5,6 +5,7 @@ status: active
 title: Git change list 与隔离提交
 parent: x-idea-architecture
 references: [x-idea-goal]
+depends-on: [git-service]
 ---
 
 # Git change list 与隔离提交

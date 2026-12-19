@@ -1,0 +1,88 @@
+---
+id: git-service
+type: module-design
+title: Git 仓库服务
+status: draft
+parent: x-idea-architecture
+references:
+  - x-idea-goal
+tags:
+  - git
+  - repository
+  - background-service
+---
+
+# Git 仓库服务
+
+## Responsibility
+
+**拟建模块，尚未实现。** Git 服务将成为 X IDEA 读取与写入 Git 仓库状态的统一入口：按 worktree 身份管理仓库会话，为 UI 提供版本化状态快照、改动、diff、引用与提交历史，并串行协调提交、分支、同步等写操作。目标边界是不让工作区服务、UI、插件和构建适配器直接读写 `.git` 或绕过服务执行 Git 命令；现有工作区分支查询和应用的项目排除规则操作仍直接访问 Git，须在服务接入时迁移。
+
+首个交付边界是只读的 Local Changes 与 Log；change list 归属和隔离提交由 `git-changelist` 在本服务的写入协调器内实现。远端同步、分支写操作、合并、变基和冲突解决不属于首个交付，但后续必须复用同一仓库会话、快照和写入锁。
+
+## Repository identity and lifecycle
+
+打开项目时从项目根向上发现 worktree，并解析其 common Git directory、worktree Git directory、当前符号引用和对象格式。仓库身份由规范化的 common directory 与 worktree identity 共同确定：同一仓库的多个 worktree 共享对象和 refs，但拥有独立的 HEAD、index 与工作树状态。
+
+非 Git 项目返回明确的 `NotRepository`，UI 显示空状态而非虚构分支。关闭项目时取消该工作区的查询与文件监听；共享仓库仍被其他工作区使用时不能终止其会话。仓库目录消失、权限改变或 worktree 被外部删除时，旧快照立即标为过期并报告原因。
+
+## Read model
+
+所有读取结果携带 `RepositorySnapshotId`，至少绑定 worktree identity、HEAD 对象、符号引用、index 指纹与工作树观察版本。UI 只能组合来自同一快照的数据；选择、diff 或提交详情落后于当前快照时丢弃结果并重新请求，不能把旧 diff 显示成当前改动。
+
+### Status and local changes
+
+状态模型必须区分：
+
+- HEAD 到 index 的外部暂存差异；
+- index 到工作树的未暂存差异；
+- 未跟踪文件；
+- 冲突与多阶段 index 条目；
+- 重命名、复制、类型变化、文件模式变化、二进制和子模块；
+- 被忽略文件（默认不进入 Local Changes，显式请求时另行读取）。
+
+同一路径可同时含已暂存与未暂存内容，UI 必须分别表达，不得把 Git index 隐式归入 change list。状态刷新由 `.git` / worktree 相关变更和显式刷新触发，允许去抖与增量失效，但每次对外发布的是自洽快照。大型未跟踪目录按需展开，不能为显示面板递归读取整个项目。
+
+### Diff
+
+Diff 请求声明基线、目标、路径、文本/二进制模式及可选改动块范围。首版支持 HEAD↔index、index↔worktree 和 HEAD↔worktree；文本 diff 返回稳定的行与 hunk 标识、上下文和换行信息，二进制、子模块及不可安全拆分项返回结构化说明，不伪造文本差异。
+
+读取 diff 不改写 index 或工作树。超大文件、生成文件和达到资源上限的 diff 返回可解释的截断或不可预览状态；取消过期请求后不继续占用 UI 所属任务配额。
+
+### References and log
+
+引用模型区分当前 HEAD、本地分支、远端跟踪分支、标签及 detached HEAD。Log 查询支持引用范围、文本/作者/日期/路径过滤、分页游标和拓扑顺序；提交记录至少包含对象 ID、父提交、主题、作者、提交者时间与指向该提交的 refs。提交详情和 changed files 按需加载，不为初始列表预取每个提交的完整 diff。
+
+提交图 lane 在稳定排序的查询结果上计算；分页追加不得重排已经展示的提交。浅克隆、缺失对象和损坏引用必须返回结构化错误，不能用不完整历史冒充完整结果。
+
+## Execution boundary
+
+Git 发现、状态、diff、对象读取、日志遍历、钩子和所有写操作都在后台执行器中运行；UI 渲染线程只提交请求和消费结果。外部 `git` 可作为经过能力检查的后端，但命令、环境、工作目录、编码、超时、取消和输出上限由服务封装，UI 不拼接 shell 字符串。后端能力差异通过显式 capability 暴露，不通过猜测版本隐藏失败。
+
+每个仓库的写操作串行化；只读查询可并发，但在写入开始和结束时按快照规则失效。读取不能持有阻塞外部 Git 的长期锁。写操作遵守 Git 原生锁并检测 IDE 外的并发变化，冲突时停止并要求刷新。
+
+## UI contract
+
+Git 工具窗口由应用层渲染，服务只提供数据、能力与命令结果：
+
+- **Local Changes**：change list / 外部暂存 / 未跟踪与冲突分组，选择项后按快照加载 diff；风险状态以结构化标志呈现。
+- **Log**：引用树、分页提交图和按需详情；过滤器生成新查询并取消旧查询。
+- 加载、空、非仓库、失败、仓库忙、快照过期均有独立状态；没有真实数据时不填造分支、提交、作者或统计。
+- 未实现或当前后端不支持的写操作保持禁用，并显示原因。
+
+待审阅的深浅主题设计草案为 `docs/design/git-local-changes-dark-v1.html`、`docs/design/git-local-changes-light-v1.html`、`docs/design/git-log-dark-v1.html` 与 `docs/design/git-log-light-v1.html`。
+
+## Safety and invariants
+
+- UI 和其他模块不直接修改 `.git`、index、refs、worktree Git 元数据或 change list 存储。
+- 任何会改变仓库的操作在执行前验证其预览所绑定的 HEAD、符号引用、index 与工作树输入仍然匹配；过期即中止。
+- 外部暂存、未选 change list 和工作树内容不得因 IDE 操作丢失、覆盖或被夹带。
+- 失败与取消不能留下被 IDE 持有的 Git 锁；需要跨 ref/index 的恢复语义由 `git-changelist` 规定。
+- 凭据不写入日志、项目文件或 X IDEA 自有设置；认证交给受控凭据提供者，首个交付不实现远端认证。
+- 路径始终按原始字节/平台路径处理；显示层的替换字符不能反向作为 Git 操作输入。
+
+## Verification boundary
+
+以临时真实仓库做端到端夹具，覆盖普通修改、同文件已暂存加未暂存、未跟踪、删除、重命名、二进制、文件模式、冲突、初始仓库、detached HEAD、多 worktree、浅克隆、外部 Git 并发写入和大历史分页。断言不仅检查 UI DTO，还要对照 Git 对象、refs、index stages 与工作树内容。
+
+性能验收记录至少包括：大型仓库首次状态时间、增量刷新时间、Log 首屏与翻页延迟、diff 取消后的资源回收。测试不得依赖开发者全局 Git 配置、凭据或默认分支名。
