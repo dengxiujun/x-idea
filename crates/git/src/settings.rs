@@ -1,4 +1,4 @@
-use crate::{git, git_path};
+use crate::{discovery_failure, git, git_path};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -30,7 +30,10 @@ pub fn ensure_project_settings_excluded(
     )
     .map_err(GitSettingsError::GitService)?;
     if !ok {
-        return Ok(ExcludeOutcome::NotRepository);
+        return match discovery_failure(root) {
+            crate::Error::NotRepository => Ok(ExcludeOutcome::NotRepository),
+            error => Err(GitSettingsError::GitService(error)),
+        };
     }
     let exclude_path = git_path(output).map_err(GitSettingsError::GitService)?;
     let existing = match fs::read_to_string(&exclude_path) {
@@ -194,6 +197,17 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn damaged_git_pointer_never_approves_project_settings_save() {
+        let temp = tempdir().unwrap();
+        fs::write(temp.path().join(".git"), "gitdir: /does-not-exist\n").unwrap();
+        assert!(matches!(
+            ensure_project_settings_excluded(temp.path()),
+            Err(GitSettingsError::GitService(crate::Error::Git(_)))
+        ));
+        assert!(!temp.path().join(".x-idea").exists());
     }
 
     #[test]

@@ -246,6 +246,17 @@ fn read(
     })
 }
 
+fn discovery_failure(root: &Path) -> Error {
+    if root
+        .ancestors()
+        .any(|dir| fs::symlink_metadata(dir.join(".git")).is_ok())
+    {
+        Error::Git("cannot read repository metadata".into())
+    } else {
+        Error::NotRepository
+    }
+}
+
 /// Discover the containing worktree and return a validated metadata snapshot.
 /// This does not validate worktree file contents or provide an atomic Git transaction.
 pub fn snapshot(root: impl AsRef<Path>) -> Result<RepositorySnapshot, Error> {
@@ -255,14 +266,7 @@ pub fn snapshot(root: impl AsRef<Path>) -> Result<RepositorySnapshot, Error> {
     }
     let (ok, inside) = git(root, &["rev-parse", "--is-inside-work-tree"])?;
     if !ok || inside != b"true\n" {
-        let has_git_marker = root
-            .ancestors()
-            .any(|dir| fs::symlink_metadata(dir.join(".git")).is_ok());
-        return Err(if has_git_marker {
-            Error::Git("cannot read repository metadata".into())
-        } else {
-            Error::NotRepository
-        });
+        return Err(discovery_failure(root));
     }
     let identity = RepositoryIdentity {
         worktree: directory(root, &["rev-parse", "--show-toplevel"])?,

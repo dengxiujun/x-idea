@@ -8211,6 +8211,7 @@ version = "0.1.0"
 dependencies = [
  "gpui-kit",
  "smol",
+ "tempfile",
  "x-idea-git",
  "x-idea-workspace",
 ]

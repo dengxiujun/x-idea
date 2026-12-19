@@ -4269,6 +4269,27 @@ fn save_project(
     }
 }
 
+#[cfg(test)]
+mod git_settings_save_tests {
+    use super::save_project;
+    use x_idea_workspace::{ProjectSettings, ProjectSettingsStore};
+
+    #[test]
+    fn damaged_repository_does_not_write_project_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join(".git"), "gitdir: /does-not-exist\n").unwrap();
+        let store = ProjectSettingsStore::for_project(temp.path());
+        let error = save_project(
+            &Some(store.clone()),
+            Some(temp.path()),
+            &ProjectSettings::default(),
+        )
+        .unwrap_err();
+        assert!(error.contains("无法确保 .x-idea/ 不被提交"));
+        assert!(!store.path().exists());
+    }
+}
+
 fn welcome_nav_item(
     glyph: SharedString,
     label: &'static str,
