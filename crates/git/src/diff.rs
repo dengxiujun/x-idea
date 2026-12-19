@@ -337,6 +337,16 @@ fn parse_mode_records(bytes: &[u8], path: &Path) -> Result<Vec<String>, Error> {
 
 /// A text diff of an untracked path against empty content.
 fn synthesize_untracked(target: &Path) -> Result<Diff, Error> {
+    let metadata = match fs::symlink_metadata(target) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Diff::Empty),
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.file_type().is_symlink() {
+        // Git stores a symlink blob as the link target itself, never as the target's content.
+        let target_path = fs::read_link(target)?;
+        return synthesize_text(target_path.as_os_str().as_encoded_bytes(), false);
+    }
     use io::Read;
     let mut file = match fs::File::open(target) {
         Ok(file) => file,
@@ -354,10 +364,14 @@ fn synthesize_untracked(target: &Path) -> Result<Diff, Error> {
             bytes.truncate(end + 1);
         }
     }
+    synthesize_text(&bytes, truncated)
+}
+
+fn synthesize_text(bytes: &[u8], truncated: bool) -> Result<Diff, Error> {
     if bytes.is_empty() {
         return Ok(Diff::Empty);
     }
-    let Ok(text) = std::str::from_utf8(&bytes) else {
+    let Ok(text) = std::str::from_utf8(bytes) else {
         return Ok(Diff::Binary);
     };
     if bytes.contains(&0) {

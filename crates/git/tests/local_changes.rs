@@ -1019,3 +1019,44 @@ fn detached_head_and_linked_worktree_status_and_diff_work() {
     let detached_diff = diff(&repo, DiffBase::HeadToWorktree, "file.txt").unwrap();
     assert_eq!(texts(&detached_diff.result), vec!["one", "detached"]);
 }
+
+#[cfg(unix)]
+#[test]
+fn untracked_symlink_diff_shows_the_link_target_not_the_target_contents() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init(&repo);
+    write(&repo, "target.txt", "secret target content\n");
+    write(&repo, "dir/file.txt", "nested target content\n");
+    commit_all(&repo, "initial");
+    symlink("target.txt", repo.join("link-file")).unwrap();
+    symlink("dir", repo.join("link-dir")).unwrap();
+
+    let current = status(&repo).unwrap();
+    assert_eq!(
+        entries_for(&current, "link-file")[0].group,
+        StatusGroup::Untracked
+    );
+    assert_eq!(
+        entries_for(&current, "link-dir")[0].group,
+        StatusGroup::Untracked
+    );
+
+    let file_link = diff(&repo, DiffBase::HeadToWorktree, "link-file").unwrap();
+    let lines = texts(&file_link.result);
+    assert!(lines.iter().any(|line| line == "target.txt"), "{lines:?}");
+    assert!(
+        !lines.iter().any(|line| line.contains("secret target content")),
+        "{lines:?}"
+    );
+
+    let dir_link = diff(&repo, DiffBase::HeadToWorktree, "link-dir").unwrap();
+    let lines = texts(&dir_link.result);
+    assert!(lines.iter().any(|line| line == "dir"), "{lines:?}");
+    assert!(
+        !lines.iter().any(|line| line.contains("nested target content")),
+        "{lines:?}"
+    );
+}
