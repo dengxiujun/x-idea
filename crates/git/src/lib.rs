@@ -174,11 +174,7 @@ fn fingerprint(path: &Path) -> Result<Option<[u8; 32]>, Error> {
     }
     Ok(Some(hash.finalize().into()))
 }
-fn read(
-    root: &Path,
-    identity: RepositoryIdentity,
-    epoch: u64,
-) -> Result<RepositorySnapshot, Error> {
+fn read_head(root: &Path) -> Result<Head, Error> {
     let (sym_ok, sym) = git(root, &["symbolic-ref", "-q", "HEAD"])?;
     let reference = if sym_ok {
         Some(
@@ -195,15 +191,23 @@ fn read(
         .map_err(|_| Error::Git("invalid HEAD oid".into()))?
         .trim()
         .to_owned();
-    let head = match (reference, oid_ok) {
-        (Some(reference), true) => Head::Attached {
+    match (reference, oid_ok) {
+        (Some(reference), true) => Ok(Head::Attached {
             reference,
             object: oid,
-        },
-        (Some(reference), false) => Head::Unborn { reference },
-        (None, true) => Head::Detached { object: oid },
-        (None, false) => return Err(Error::Git("unreadable HEAD".into())),
-    };
+        }),
+        (Some(reference), false) => Ok(Head::Unborn { reference }),
+        (None, true) => Ok(Head::Detached { object: oid }),
+        (None, false) => Err(Error::Git("unreadable HEAD".into())),
+    }
+}
+
+fn read(
+    root: &Path,
+    identity: RepositoryIdentity,
+    epoch: u64,
+) -> Result<RepositorySnapshot, Error> {
+    let head = read_head(root)?;
     let raw = text(
         root,
         &[
@@ -282,6 +286,27 @@ pub fn snapshot(root: impl AsRef<Path>) -> Result<RepositorySnapshot, Error> {
         let end = read(root, identity.clone(), epoch)?;
         if first == end {
             return Ok(end);
+        }
+    }
+    Err(Error::StaleSnapshot)
+}
+
+/// Read the checked-out HEAD without scanning refs or hashing the index.
+/// Intended for frequent background refreshes of the workbench branch display.
+pub fn current_head(root: impl AsRef<Path>) -> Result<Head, Error> {
+    let root = root.as_ref();
+    if !root.is_dir() {
+        return Err(Error::NotRepository);
+    }
+    let (ok, inside) = git(root, &["rev-parse", "--is-inside-work-tree"])?;
+    if !ok || inside != b"true\n" {
+        return Err(discovery_failure(root));
+    }
+    for _ in 0..RETRIES {
+        let before = read_head(root)?;
+        let after = read_head(root)?;
+        if before == after {
+            return Ok(after);
         }
     }
     Err(Error::StaleSnapshot)

@@ -147,6 +147,7 @@ pub struct Workbench {
     system_dark: bool,
     status: String,
     generation: u64,
+    branch_refresh: BranchRefreshState,
     preview_request: u64,
     directory_request: u64,
     filter_request: u64,
@@ -154,9 +155,43 @@ pub struct Workbench {
     watch_suppression: Option<WatchSuppression>,
     watch_stop: Option<Arc<AtomicBool>>,
     watch_task: Option<Task<()>>,
+    branch_refresh_task: Option<Task<()>>,
     theme_kind: ThemeKind,
     _appearance_subscription: Subscription,
     _activation_subscription: Subscription,
+}
+
+#[derive(Default)]
+struct BranchRefreshState {
+    epoch: u64,
+    in_flight: bool,
+}
+
+impl BranchRefreshState {
+    fn release(&mut self) {
+        self.epoch += 1;
+        self.in_flight = false;
+    }
+
+    fn start(&mut self) -> Option<u64> {
+        if self.in_flight {
+            return None;
+        }
+        self.in_flight = true;
+        Some(self.epoch)
+    }
+
+    fn is_current(&self, epoch: u64) -> bool {
+        self.epoch == epoch
+    }
+
+    fn complete(&mut self, epoch: u64) -> bool {
+        if !self.is_current(epoch) {
+            return false;
+        }
+        self.in_flight = false;
+        true
+    }
 }
 
 struct ProjectView {
@@ -368,6 +403,7 @@ impl Workbench {
         // The menu bar is application-wide but describes the active window.
         let activation_subscription = cx.observe_window_activation(window, |workbench, _, cx| {
             crate::menus::install(cx, workbench.menu_scope());
+            workbench.refresh_branch(cx);
         });
         let window_handle = window.window_handle();
         let mut workbench = Self {
@@ -411,6 +447,7 @@ impl Workbench {
             system_dark,
             status,
             generation: 0,
+            branch_refresh: BranchRefreshState::default(),
             preview_request: 0,
             directory_request: 0,
             filter_request: 0,
@@ -418,6 +455,7 @@ impl Workbench {
             watch_suppression: None,
             watch_stop: None,
             watch_task: None,
+            branch_refresh_task: None,
             theme_kind,
             _appearance_subscription: appearance_subscription,
             _activation_subscription: activation_subscription,
@@ -540,6 +578,7 @@ impl Workbench {
     /// Drops everything that belongs to the open project; the window, theme and settings stay.
     fn release_project(&mut self) {
         self.generation += 1;
+        self.branch_refresh.release();
         self.settings_open = false;
         self.settings_session = None;
         self.settings_confirm_discard = false;
@@ -558,6 +597,7 @@ impl Workbench {
         self.watch_sender = None;
         self.watch_suppression = None;
         self.watch_task = None;
+        self.branch_refresh_task = None;
     }
 
     /// Leaves the workbench for the welcome screen: a new launcher window replaces this one, so
@@ -742,19 +782,7 @@ impl Workbench {
                     .map_err(|error| error.to_string())?,
             );
             let root = project.root().as_path().to_path_buf();
-            let branch = match x_idea_git::snapshot(&root) {
-                Ok(snapshot) => match snapshot.id.head {
-                    x_idea_git::Head::Attached { reference, .. }
-                    | x_idea_git::Head::Unborn { reference } => {
-                        reference.strip_prefix("refs/heads/").map(str::to_owned)
-                    }
-                    x_idea_git::Head::Detached { object } => {
-                        Some(format!("游离 HEAD · {}", &object[..object.len().min(7)]))
-                    }
-                },
-                Err(x_idea_git::Error::NotRepository) => None,
-                Err(_) => Some("Git 状态不可用".to_owned()),
-            };
+            let branch = branch_label(x_idea_git::current_head(&root));
             // Start watching before the first snapshot so changes made during the initial read
             // are either observed here or queued for the consumer.
             let watcher = WorkspaceWatcher::start(&root).map_err(|error| error.to_string())?;
@@ -842,7 +870,61 @@ impl Workbench {
         });
         self.status = "项目目录已打开 · 文件树按需加载".to_owned();
         self.start_watching(watcher, cx);
+        self.start_branch_refresh(cx);
         self.record_recent_project(root, cx);
+    }
+
+    fn start_branch_refresh(&mut self, cx: &mut Context<Self>) {
+        let generation = self.branch_refresh.epoch;
+        self.branch_refresh_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                smol::Timer::after(Duration::from_secs(2)).await;
+                let alive = this.update(cx, |workbench, cx| {
+                    if !workbench.branch_refresh.is_current(generation)
+                        || workbench.project.is_none()
+                    {
+                        return false;
+                    }
+                    workbench.refresh_branch(cx);
+                    true
+                });
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn refresh_branch(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.project.as_ref().map(|project| project.root.clone()) else {
+            return;
+        };
+        let Some(generation) = self.branch_refresh.start() else {
+            return;
+        };
+        let task = cx.background_executor().spawn(async move {
+            let branch = branch_label(x_idea_git::current_head(&root));
+            (root, branch)
+        });
+        cx.spawn(async move |this, cx| {
+            let (root, branch) = task.await;
+            let _ = this.update(cx, |workbench, cx| {
+                if !workbench.branch_refresh.complete(generation) {
+                    return;
+                }
+                let Some(project) = workbench.project.as_mut() else {
+                    return;
+                };
+                if project.root != root {
+                    return;
+                }
+                if project.branch != branch {
+                    project.branch = branch;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn start_watching(&mut self, watcher: WorkspaceWatcher, cx: &mut Context<Self>) {
@@ -4266,6 +4348,102 @@ fn save_project(
     match x_idea_git::ensure_project_settings_excluded(root) {
         Ok(_) => store.save(settings).map_err(|error| error.to_string()),
         Err(error) => Err(format!("无法确保 .x-idea/ 不被提交：{error}")),
+    }
+}
+
+fn branch_label(result: Result<x_idea_git::Head, x_idea_git::Error>) -> Option<String> {
+    match result {
+        Ok(head) => match head {
+            x_idea_git::Head::Attached { reference, .. }
+            | x_idea_git::Head::Unborn { reference } => {
+                reference.strip_prefix("refs/heads/").map(str::to_owned)
+            }
+            x_idea_git::Head::Detached { object } => {
+                Some(format!("游离 HEAD · {}", &object[..object.len().min(7)]))
+            }
+        },
+        Err(x_idea_git::Error::NotRepository) => None,
+        Err(_) => Some("Git 状态不可用".to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod branch_refresh_tests {
+    use super::{BranchRefreshState, branch_label};
+    use std::process::Command;
+
+    #[test]
+    fn existing_project_refresh_stays_active_until_release() {
+        let mut refresh = BranchRefreshState::default();
+        let active_query = refresh.start().unwrap();
+        assert!(refresh.is_current(active_query));
+        assert!(refresh.complete(active_query));
+        assert!(refresh.start().is_some());
+    }
+
+    #[test]
+    fn old_project_result_cannot_clear_new_project_in_flight_request() {
+        let mut refresh = BranchRefreshState::default();
+        let old_query = refresh.start().unwrap();
+        refresh.release();
+        let new_query = refresh.start().unwrap();
+        assert!(!refresh.complete(old_query));
+        assert!(refresh.start().is_none());
+        assert!(refresh.complete(new_query));
+        assert!(refresh.start().is_some());
+    }
+
+    #[test]
+    fn external_branch_switch_and_detach_change_the_display_value() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        let git = |args: &[&str]| {
+            let result = Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env(
+                    "GIT_CONFIG_GLOBAL",
+                    if cfg!(windows) { "NUL" } else { "/dev/null" },
+                )
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.org")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.org")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        git(&["init", "-b", "primary"]);
+        assert_eq!(
+            branch_label(x_idea_git::current_head(repo)),
+            Some("primary".into())
+        );
+        std::fs::write(repo.join("file"), "contents").unwrap();
+        git(&["add", "file"]);
+        git(&["commit", "-m", "initial"]);
+        git(&["switch", "-c", "other"]);
+        assert_eq!(
+            branch_label(x_idea_git::current_head(repo)),
+            Some("other".into())
+        );
+        git(&["checkout", "--detach"]);
+        assert!(
+            branch_label(x_idea_git::current_head(repo))
+                .unwrap()
+                .starts_with("游离 HEAD · ")
+        );
+        assert_eq!(
+            branch_label(x_idea_git::current_head(
+                tempfile::tempdir().unwrap().path()
+            )),
+            None
+        );
     }
 }
 
