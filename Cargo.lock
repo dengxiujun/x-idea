@@ -8216,6 +8216,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "x-idea-git"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "x-idea-workspace"
 version = "0.1.0"
 dependencies = [

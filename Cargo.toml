@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/app", "crates/workspace"]
+members = ["crates/app", "crates/workspace", "crates/git"]
 default-members = ["crates/app"]
 resolver = "2"
 
