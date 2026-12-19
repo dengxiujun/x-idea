@@ -2,14 +2,10 @@
 id: git-service
 type: module-design
 title: Git 仓库服务
-status: draft
+status: active
 parent: x-idea-architecture
-references:
-  - x-idea-goal
-tags:
-  - git
-  - repository
-  - background-service
+references: [x-idea-goal]
+tags: [git, repository, background-service]
 ---
 
 # Git 仓库服务
@@ -18,7 +14,7 @@ tags:
 
 **拟建模块，尚未实现。** Git 服务将成为 X IDEA 读取与写入 Git 仓库状态的统一入口：按 worktree 身份管理仓库会话，为 UI 提供版本化状态快照、改动、diff、引用与提交历史，并串行协调提交、分支、同步等写操作。目标边界是不让工作区服务、UI、插件和构建适配器直接读写 `.git` 或绕过服务执行 Git 命令；现有工作区分支查询和应用的项目排除规则操作仍直接访问 Git，须在服务接入时迁移。
 
-首个交付边界是只读的 Local Changes 与 Log；change list 归属和隔离提交由 `git-changelist` 在本服务的写入协调器内实现。远端同步、分支写操作、合并、变基和冲突解决不属于首个交付，但后续必须复用同一仓库会话、快照和写入锁。
+首批 Git 工具窗口功能是只读的 Local Changes 与 Log；服务接管现有 `.git/info/exclude` 写入路径不代表开放新的 Git 写入操作。change list 归属和隔离提交由 `git-changelist` 在本服务的写入协调器内实现。远端同步、分支写操作、合并、变基和冲突解决尚未纳入首批界面功能，但后续必须复用同一仓库会话、快照和写入锁。
 
 ## Repository identity and lifecycle
 
@@ -74,7 +70,7 @@ Git 工具窗口由应用层渲染，服务只提供数据、能力与命令结�
 - 加载、空、非仓库、失败、仓库忙、快照过期均有独立状态；没有真实数据时不填造分支、提交、作者或统计。
 - 未实现或当前后端不支持的写操作保持禁用，并显示原因。隔离提交未完成安全验收前，Local Changes 的提交说明输入区与提交按钮一同禁用；不能只禁用按钮却留下可编辑的提交说明。
 
-待审阅的深浅主题设计草案为 `docs/design/git-local-changes-dark-v1.html`、`docs/design/git-local-changes-light-v1.html`、`docs/design/git-log-dark-v1.html` 与 `docs/design/git-log-light-v1.html`。
+已审定的深浅主题设计基准为 `docs/design/git-local-changes-dark-v1.html`、`docs/design/git-local-changes-light-v1.html`、`docs/design/git-log-dark-v1.html` 与 `docs/design/git-log-light-v1.html`。
 
 ## Safety and invariants
 

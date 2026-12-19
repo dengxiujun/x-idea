@@ -29,7 +29,7 @@ Java 语义分析与导航由 Rust 实现，可复用开源 Rust 解析器和基
 
 ## Workbench shell
 
-已批准的视觉与交互基准存档于 [IDEA New UI 深浅双主题设计稿 v3](docs/design/workbench-ui-design-v3.html)。设置功能的已批准入口、模态窗口、分类导航、主题与文件可见性页面，分别见 [设置界面浅色设计稿](docs/design/settings-redesign-v1.html) 和 [设置界面深色设计稿](docs/design/settings-redesign-dark-v1.html)。Git 工具窗口的设计草案分别见 [Local Changes 深色](docs/design/git-local-changes-dark-v1.html)、[Local Changes 浅色](docs/design/git-local-changes-light-v1.html)、[Log 深色](docs/design/git-log-dark-v1.html) 和 [Log 浅色](docs/design/git-log-light-v1.html)。设置的持久化契约、主题与尺寸字段、规则匹配与优先级见 `workspace`；Git 状态、diff、历史与写入安全契约见 `git-service` 和 `git-changelist`。本节只描述界面入口与呈现，不重复模块契约。后续界面修改应先更新相关设计稿，再同步实现与本节契约。
+已批准的视觉与交互基准存档于 [IDEA New UI 深浅双主题设计稿 v3](docs/design/workbench-ui-design-v3.html)。设置功能的已批准入口、模态窗口、分类导航、主题与文件可见性页面，分别见 [设置界面浅色设计稿](docs/design/settings-redesign-v1.html) 和 [设置界面深色设计稿](docs/design/settings-redesign-dark-v1.html)。Git 工具窗口的已审定设计基准分别见 [Local Changes 深色](docs/design/git-local-changes-dark-v1.html)、[Local Changes 浅色](docs/design/git-local-changes-light-v1.html)、[Log 深色](docs/design/git-log-dark-v1.html) 和 [Log 浅色](docs/design/git-log-light-v1.html)。设置的持久化契约、主题与尺寸字段、规则匹配与优先级见 `workspace`；Git 状态、diff、历史与写入安全契约见 `git-service` 和 `git-changelist`。本节只描述界面入口与呈现，不重复模块契约。后续界面修改应先更新相关设计稿，再同步实现与本节契约。
 
 应用以一套布局组件呈现 IDEA New UI 风格工作台，深浅主题只是同一组颜色令牌的两套取值。主题默认跟随系统并观察运行时外观变化，也可显式固定浅色或深色；切换主题不重置项目、标签或面板状态。通用图标来自 gpui-kit 的 Lucide 资源，文件类型标识由项目自有绘制提供，不依赖 IntelliJ 素材。
 
@@ -41,7 +41,7 @@ Project 树的行高度固定，名称永远单行显示，缩进与文件名合
 
 启动进入欢迎页，不自动打开上次的项目。欢迎页与工作台是两个窗口，各自在显示器可用区域居中打开：欢迎窗口 900×600，打开项目后新建 1400×900 的工作台窗口并关闭欢迎窗口，关闭项目时反过来。窗口建立后用户可自行调整尺寸；窗口尺寸只在本次运行内生效，不写入设置。欢迎页与工作区在同一个窗口内切换：左侧导航提供项目入口与设置，主区是搜索、打开入口和最近项目列表；未接入的入口灰显标注“尚未提供”。选择项目后进入工作区，“File · Close Project”回到欢迎页并释放该项目。最近项目是按本机历史排序的入口，不属于设置：它写入配置目录下独立的 `recent-projects.toml`，只记规范化路径与打开时间，目录不可用时置灰保留而不是自动剔除。
 
-未接入的功能保持灰显或明确说明；底部工具区默认收起，状态栏不填造 Git、构建、语义或编码信息。Git 工具窗口的拟定布局（尚未实现）：Git 入口放在工作台左侧竖向工具窗口条的下半段，展开后复用可调整高度的底部区域；底部状态栏左侧只显示当前文件面包屑，不显示分支或改动数量。Git 工具窗口包含 Local Changes 与 Log：Local Changes 左侧按 change list、未跟踪和外部暂存分组，右侧显示所选文件 diff，提交区固定在列表下方；Log 左侧为引用树，中间为可过滤、分页的提交图，右侧按需显示提交详情与 changed files。
+未接入的功能保持灰显或明确说明；底部工具区默认收起，状态栏不填造 Git、构建、语义或编码信息。Git 工具窗口的目标布局（尚未实现）：Git 入口放在工作台左侧竖向工具窗口条的下半段，展开后复用可调整高度的底部区域；底部状态栏左侧只显示当前文件面包屑，不显示分支或改动数量。Git 工具窗口包含 Local Changes 与 Log：Local Changes 左侧按 change list、未跟踪和外部暂存分组，右侧显示所选文件 diff，提交区固定在列表下方；Log 左侧为引用树，中间为可过滤、分页的提交图，右侧按需显示提交详情与 changed files。
 
 ## Critical flows
 
