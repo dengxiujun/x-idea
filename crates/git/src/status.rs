@@ -159,7 +159,10 @@ fn push_staged_and_unstaged(
     if unstaged != b'.' {
         entries.push(StatusEntry {
             path: path.to_path_buf(),
-            orig_path: None,
+            orig_path: match unstaged {
+                b'R' | b'C' => orig.map(Path::to_path_buf),
+                _ => None,
+            },
             group: StatusGroup::Worktree,
             change: kind_for(unstaged),
             is_submodule,

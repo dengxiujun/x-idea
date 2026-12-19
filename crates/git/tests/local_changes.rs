@@ -7,7 +7,7 @@ use std::{
 };
 use x_idea_git::{
     ChangeKind, Diff, DiffBase, DiffLineKind, Error, Head, StatusEntry, StatusGroup,
-    StatusSnapshot, diff, snapshot, status,
+    StatusSnapshot, diff, diff_with_original, snapshot, status,
 };
 
 fn git_command(dir: &Path, args: &[&str]) -> Command {
@@ -1048,7 +1048,9 @@ fn untracked_symlink_diff_shows_the_link_target_not_the_target_contents() {
     let lines = texts(&file_link.result);
     assert!(lines.iter().any(|line| line == "target.txt"), "{lines:?}");
     assert!(
-        !lines.iter().any(|line| line.contains("secret target content")),
+        !lines
+            .iter()
+            .any(|line| line.contains("secret target content")),
         "{lines:?}"
     );
 
@@ -1056,7 +1058,39 @@ fn untracked_symlink_diff_shows_the_link_target_not_the_target_contents() {
     let lines = texts(&dir_link.result);
     assert!(lines.iter().any(|line| line == "dir"), "{lines:?}");
     assert!(
-        !lines.iter().any(|line| line.contains("nested target content")),
+        !lines
+            .iter()
+            .any(|line| line.contains("nested target content")),
         "{lines:?}"
     );
+}
+
+#[test]
+fn staged_rename_diff_uses_both_original_and_new_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init(&repo);
+    write(&repo, "before.txt", "one\ntwo\nthree\nfour\n");
+    commit_all(&repo, "initial");
+    git(&repo, &["mv", "before.txt", "after.txt"]);
+
+    let pure_rename =
+        diff_with_original(&repo, DiffBase::HeadToIndex, "after.txt", "before.txt").unwrap();
+    assert!(
+        matches!(&pure_rename.result, Diff::Unavailable { reason } if reason.contains("重命名")),
+        "{:?}",
+        pure_rename.result
+    );
+    assert_eq!(
+        pure_rename.orig_path.as_deref(),
+        Some(Path::new("before.txt"))
+    );
+
+    write(&repo, "after.txt", "one\ntwo\nthree\nchanged\n");
+    git(&repo, &["add", "after.txt"]);
+    let edited_rename =
+        diff_with_original(&repo, DiffBase::HeadToIndex, "after.txt", "before.txt").unwrap();
+    let lines = texts(&edited_rename.result);
+    assert!(lines.iter().any(|line| line == "four"), "{lines:?}");
+    assert!(lines.iter().any(|line| line == "changed"), "{lines:?}");
 }

@@ -4,7 +4,9 @@
 mod diff;
 mod settings;
 mod status;
-pub use diff::{Diff, DiffBase, DiffHunk, DiffLine, DiffLineKind, DiffSnapshot, diff};
+pub use diff::{
+    Diff, DiffBase, DiffHunk, DiffLine, DiffLineKind, DiffSnapshot, diff, diff_with_original,
+};
 pub use settings::{ExcludeOutcome, GitSettingsError, ensure_project_settings_excluded};
 pub use status::{ChangeKind, StatusEntry, StatusGroup, StatusSnapshot, status};
 use std::{

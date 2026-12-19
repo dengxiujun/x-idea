@@ -198,6 +198,7 @@ impl BranchRefreshState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GitSelection {
     path: PathBuf,
+    orig_path: Option<PathBuf>,
     group: x_idea_git::StatusGroup,
     base: x_idea_git::DiffBase,
 }
@@ -1077,14 +1078,25 @@ impl Workbench {
                     GitStatusView::Ready(previous) => Some(previous.entries.clone()),
                     _ => None,
                 };
-                let selection_exists = self.git_panel.selected.as_ref().is_some_and(|selected| {
+                let selected_entry = self.git_panel.selected.as_ref().and_then(|selected| {
                     snapshot
                         .entries
                         .iter()
-                        .any(|entry| entry.path == selected.path && entry.group == selected.group)
+                        .find(|entry| entry.path == selected.path && entry.group == selected.group)
+                        .cloned()
                 });
-                if !selection_exists {
+                let selection_changed = match (&self.git_panel.selected, &selected_entry) {
+                    (Some(selected), Some(entry)) => *selected != git_selection_for(entry),
+                    _ => false,
+                };
+                if selected_entry.is_none() {
                     self.git_panel.clear_selection();
+                } else if selection_changed {
+                    let entry = selected_entry.expect("checked selection");
+                    self.git_panel.selected = Some(git_selection_for(&entry));
+                    self.git_panel.diff_request = self.git_panel.diff_request.wrapping_add(1);
+                    self.git_panel.diff_in_flight = false;
+                    self.git_panel.diff = GitDiffView::Empty;
                 }
                 if self.git_panel.selected.is_none()
                     && let Some(entry) = snapshot.entries.first()
@@ -1108,7 +1120,9 @@ impl Workbench {
                     !matches!(
                         &self.git_panel.diff,
                         GitDiffView::Ready(diff)
-                            if diff.path == selection.path && diff.base == selection.base
+                            if diff.path == selection.path
+                                && diff.orig_path == selection.orig_path
+                                && diff.base == selection.base
                     )
                 });
                 self.git_panel.status = GitStatusView::Ready(snapshot);
@@ -1176,18 +1190,26 @@ impl Workbench {
         let request = self.git_panel.diff_request;
         let epoch = self.git_panel.epoch;
         self.git_panel.diff_in_flight = true;
-        if !matches!(&self.git_panel.diff, GitDiffView::Ready(diff) if diff.path == selection.path && diff.base == selection.base)
+        if !matches!(&self.git_panel.diff, GitDiffView::Ready(diff) if diff.path == selection.path && diff.orig_path == selection.orig_path && diff.base == selection.base)
         {
             self.git_panel.diff = GitDiffView::Loading;
         }
         let task_root = root.clone();
         let task_selection = selection.clone();
         let task = cx.background_executor().spawn(async move {
-            let result = x_idea_git::diff(
-                task_root.as_path(),
-                task_selection.base,
-                &task_selection.path,
-            );
+            let result = match task_selection.orig_path.as_deref() {
+                Some(original) => x_idea_git::diff_with_original(
+                    task_root.as_path(),
+                    task_selection.base,
+                    &task_selection.path,
+                    original,
+                ),
+                None => x_idea_git::diff(
+                    task_root.as_path(),
+                    task_selection.base,
+                    &task_selection.path,
+                ),
+            };
             (task_root, task_selection, result)
         });
         cx.spawn(async move |this, cx| {
@@ -5127,6 +5149,7 @@ fn git_selection_for(entry: &x_idea_git::StatusEntry) -> GitSelection {
     };
     GitSelection {
         path: entry.path.clone(),
+        orig_path: entry.orig_path.clone(),
         group: entry.group,
         base,
     }
@@ -5366,6 +5389,16 @@ mod git_panel_tests {
             git_diff_base_label(x_idea_git::DiffBase::HeadToWorktree),
             "HEAD ↔ 工作树"
         );
+        let renamed = x_idea_git::StatusEntry {
+            path: PathBuf::from("after.txt"),
+            orig_path: Some(PathBuf::from("before.txt")),
+            group: x_idea_git::StatusGroup::ExternallyStaged,
+            change: x_idea_git::ChangeKind::Renamed,
+            is_submodule: false,
+        };
+        let selection = git_selection_for(&renamed);
+        assert_eq!(selection.base, x_idea_git::DiffBase::HeadToIndex);
+        assert_eq!(selection.orig_path, Some(PathBuf::from("before.txt")));
     }
 
     #[test]
@@ -5393,6 +5426,7 @@ mod git_panel_tests {
         let mut panel = GitPanelState {
             selected: Some(GitSelection {
                 path: PathBuf::from("file.txt"),
+                orig_path: None,
                 group: x_idea_git::StatusGroup::Worktree,
                 base: x_idea_git::DiffBase::IndexToWorktree,
             }),

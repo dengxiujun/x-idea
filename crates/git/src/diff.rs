@@ -72,6 +72,8 @@ pub struct DiffSnapshot {
     pub id: RepositorySnapshotId,
     /// The requested path, relative to the worktree root.
     pub path: PathBuf,
+    /// Original path for a renamed or copied entry, relative to the worktree root.
+    pub orig_path: Option<PathBuf>,
     pub base: DiffBase,
     pub result: Diff,
 }
@@ -90,20 +92,51 @@ pub fn diff(
     base: DiffBase,
     path: impl AsRef<Path>,
 ) -> Result<DiffSnapshot, Error> {
-    let root = root.as_ref();
-    let path = path.as_ref();
+    diff_paths(root.as_ref(), base, path.as_ref(), None)
+}
+
+/// Read the diff of a renamed or copied path, covering both its current and original path.
+pub fn diff_with_original(
+    root: impl AsRef<Path>,
+    base: DiffBase,
+    path: impl AsRef<Path>,
+    original: impl AsRef<Path>,
+) -> Result<DiffSnapshot, Error> {
+    diff_paths(root.as_ref(), base, path.as_ref(), Some(original.as_ref()))
+}
+
+fn diff_paths(
+    root: &Path,
+    base: DiffBase,
+    path: &Path,
+    original: Option<&Path>,
+) -> Result<DiffSnapshot, Error> {
     for _ in 0..RETRIES {
         let before = snapshot(root)?;
         let worktree = before.id.identity.worktree.as_path();
         let target = worktree.join(path);
-        let before_content = worktree_fingerprint(&target)?;
-        let result = read_diff(worktree, &before.id.head, base, path)?;
-        let after_content = worktree_fingerprint(&target)?;
+        let original_target = original.map(|original| worktree.join(original));
+        let before_content = (
+            worktree_fingerprint(&target)?,
+            original_target
+                .as_deref()
+                .map(worktree_fingerprint)
+                .transpose()?,
+        );
+        let result = read_diff(worktree, &before.id.head, base, path, original)?;
+        let after_content = (
+            worktree_fingerprint(&target)?,
+            original_target
+                .as_deref()
+                .map(worktree_fingerprint)
+                .transpose()?,
+        );
         let after = snapshot(root)?;
         if before_content == after_content && same_metadata(&before.id, &after.id) {
             return Ok(DiffSnapshot {
                 id: after.id,
                 path: path.to_path_buf(),
+                orig_path: original.map(Path::to_path_buf),
                 base,
                 result,
             });
@@ -124,17 +157,35 @@ fn worktree_fingerprint(path: &Path) -> Result<Option<[u8; 32]>, Error> {
 
 /// Run Git with `--literal-pathspecs` and the path after `--`, so a path is never
 /// interpreted as an option or as pathspec magic.
-fn run_git_path(worktree: &Path, args: &[&str], path: &Path) -> Result<(bool, Vec<u8>), Error> {
-    let mut full = Vec::with_capacity(args.len() + 3);
+fn run_git_paths(
+    worktree: &Path,
+    args: &[&str],
+    paths: &[&Path],
+) -> Result<(bool, Vec<u8>), Error> {
+    let mut full = Vec::with_capacity(args.len() + 3 + paths.len());
     full.push(OsStr::new("--literal-pathspecs"));
     full.extend(args.iter().map(|arg| OsStr::new(*arg)));
     full.push(OsStr::new("--"));
-    full.push(path.as_os_str());
+    full.extend(paths.iter().map(|path| path.as_os_str()));
     git_os(worktree, &full)
 }
 
-fn read_diff(worktree: &Path, head: &Head, base: DiffBase, path: &Path) -> Result<Diff, Error> {
-    if has_unmerged_entries(worktree, path)? {
+fn run_git_path(worktree: &Path, args: &[&str], path: &Path) -> Result<(bool, Vec<u8>), Error> {
+    run_git_paths(worktree, args, &[path])
+}
+
+fn read_diff(
+    worktree: &Path,
+    head: &Head,
+    base: DiffBase,
+    path: &Path,
+    original: Option<&Path>,
+) -> Result<Diff, Error> {
+    let paths = match original {
+        Some(original) if original != path => vec![original, path],
+        _ => vec![path],
+    };
+    if has_unmerged_entries(worktree, &paths)? {
         return Ok(Diff::Unavailable {
             reason: "路径存在未解决的冲突，不显示合并 Diff".to_owned(),
         });
@@ -162,7 +213,7 @@ fn read_diff(worktree: &Path, head: &Head, base: DiffBase, path: &Path) -> Resul
         DiffBase::IndexToWorktree => None,
         DiffBase::HeadToIndex | DiffBase::HeadToWorktree => Some(base_tree(worktree, head)?),
     };
-    let bytes = match git_diff(worktree, base, tree.as_deref(), path) {
+    let bytes = match git_diff(worktree, base, tree.as_deref(), path, original) {
         Ok((true, bytes)) => bytes,
         Ok((false, _)) => return Err(Error::Git("git diff failed".into())),
         Err(Error::OutputLimit) => {
@@ -220,21 +271,22 @@ fn git_diff(
     base: DiffBase,
     tree: Option<&str>,
     path: &Path,
+    original: Option<&Path>,
 ) -> Result<(bool, Vec<u8>), Error> {
     let mut args = vec![
         "-c",
         "diff.suppressBlankEmpty=false",
         "diff",
-        // No colour, no configured external diff or textconv filter, no rename pairing:
-        // the requested path is always compared against its own baseline.
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
-        "--no-renames",
-        "--no-relative",
-        "--ignore-submodules=none",
-        "--unified=3",
     ];
+    if original.is_some() {
+        args.extend(["--find-renames", "--find-copies"]);
+    } else {
+        args.push("--no-renames");
+    }
+    args.extend(["--no-relative", "--ignore-submodules=none", "--unified=3"]);
     match (base, tree) {
         (DiffBase::IndexToWorktree, _) => {}
         (DiffBase::HeadToIndex, Some(tree)) => {
@@ -244,11 +296,14 @@ fn git_diff(
         (DiffBase::HeadToWorktree, Some(tree)) => args.push(tree),
         (_, None) => return Err(Error::Git("missing diff baseline".into())),
     }
-    run_git_path(worktree, &args, path)
+    match original {
+        Some(original) if original != path => run_git_paths(worktree, &args, &[original, path]),
+        _ => run_git_path(worktree, &args, path),
+    }
 }
 
-fn has_unmerged_entries(worktree: &Path, path: &Path) -> Result<bool, Error> {
-    let (ok, bytes) = run_git_path(worktree, &["ls-files", "--unmerged", "-z"], path)?;
+fn has_unmerged_entries(worktree: &Path, paths: &[&Path]) -> Result<bool, Error> {
+    let (ok, bytes) = run_git_paths(worktree, &["ls-files", "--unmerged", "-z"], paths)?;
     if !ok {
         return Err(Error::Git("cannot read index stages".into()));
     }
@@ -467,6 +522,8 @@ fn parse_diff(bytes: &[u8]) -> Result<Diff, Error> {
     let mut binary = false;
     let mut unmerged = false;
     let mut non_text = false;
+    let mut rename_seen = false;
+    let mut copy_seen = false;
 
     for line in bytes.split(|byte| *byte == b'\n') {
         if line.starts_with(b"@@ ")
@@ -494,6 +551,10 @@ fn parse_diff(bytes: &[u8]) -> Result<Diff, Error> {
                 binary = true;
             } else if line.starts_with(b"* Unmerged path ") {
                 unmerged = true;
+            } else if line.starts_with(b"rename from ") || line.starts_with(b"rename to ") {
+                rename_seen = true;
+            } else if line.starts_with(b"copy from ") || line.starts_with(b"copy to ") {
+                copy_seen = true;
             }
             continue;
         };
@@ -550,8 +611,15 @@ fn parse_diff(bytes: &[u8]) -> Result<Diff, Error> {
         });
     }
     if hunks.is_empty() {
+        let reason = if rename_seen {
+            "仅重命名或元数据变化，无文本差异"
+        } else if copy_seen {
+            "仅复制或元数据变化，无文本差异"
+        } else {
+            "Diff 中没有可显示的文本行，可能只有文件模式等元数据变化"
+        };
         return Ok(Diff::Unavailable {
-            reason: "Diff 中没有可显示的文本行，可能只有文件模式等元数据变化".to_owned(),
+            reason: reason.to_owned(),
         });
     }
     Ok(Diff::Text {
