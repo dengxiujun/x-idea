@@ -3936,6 +3936,8 @@ impl Workbench {
                             .h(px(26.))
                             .px_2()
                             .rounded_sm()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
                             .cursor_pointer()
                             .when(selected, |row| row.bg(rgb(theme.selected)))
                             .hover(move |row| row.bg(rgb(theme.hover)))
@@ -3954,10 +3956,24 @@ impl Workbench {
                                     .min_w(px(0.))
                                     .items_center()
                                     .gap_2()
-                                    .child(div().overflow_hidden().text_size(px(12.5)).child(name))
                                     .child(
                                         div()
+                                            .max_w(px(190.))
+                                            .min_w(px(0.))
+                                            .flex_none()
                                             .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(12.5))
+                                            .child(name),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
                                             .text_size(px(11.))
                                             .text_color(rgb(theme.muted))
                                             .child(location),
@@ -3966,6 +3982,11 @@ impl Workbench {
                             .when_some(rename_from, |row, original| {
                                 row.child(
                                     div()
+                                        .max_w(px(80.))
+                                        .min_w(px(0.))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
                                         .text_size(px(11.))
                                         .text_color(rgb(theme.muted))
                                         .child(format!("← {original}")),
@@ -3974,6 +3995,7 @@ impl Workbench {
                             .when(submodule, |row| {
                                 row.child(
                                     div()
+                                        .flex_none()
                                         .text_size(px(10.5))
                                         .text_color(rgb(theme.muted))
                                         .child("子模块"),
