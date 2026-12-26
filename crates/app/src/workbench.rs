@@ -5,13 +5,14 @@ use crate::diff_window::{
 };
 use crate::file_icons::{FileIconKind, classify_file_icon};
 use crate::git_log::{
-    ChangedFileRow, DisplayRefBadge, LOG_DETAILS_TOP_HEIGHT_DEFAULT, LOG_DETAILS_TOP_HEIGHT_MAX,
-    LOG_DETAILS_TOP_HEIGHT_MIN, LOG_DETAILS_WIDTH_DEFAULT, LOG_DETAILS_WIDTH_MAX,
-    LOG_DETAILS_WIDTH_MIN, LOG_REFS_WIDTH_DEFAULT, LOG_REFS_WIDTH_MAX, LOG_REFS_WIDTH_MIN,
-    build_changed_files_tree, change_kind_color, clamp_log_details_top_height,
-    clamp_log_details_width, clamp_log_refs_width, collect_changed_file_dir_keys,
-    compact_ref_badges, compute_top_stems, format_commit_timestamp, git_change_short_name,
-    is_hidden_log_file, render_commit_graph_row,
+    BranchMenuGroup, ChangedFileRow, DisplayRefBadge, LOG_DETAILS_TOP_HEIGHT_DEFAULT,
+    LOG_DETAILS_TOP_HEIGHT_MAX, LOG_DETAILS_TOP_HEIGHT_MIN, LOG_DETAILS_WIDTH_DEFAULT,
+    LOG_DETAILS_WIDTH_MAX, LOG_DETAILS_WIDTH_MIN, LOG_REFS_WIDTH_DEFAULT, LOG_REFS_WIDTH_MAX,
+    LOG_REFS_WIDTH_MIN, build_changed_files_tree, change_kind_color, clamp_log_details_top_height,
+    clamp_log_details_width, clamp_log_refs_width, collect_branch_menu_groups,
+    collect_changed_file_dir_keys, collect_favorite_branch_refs, compact_ref_badges,
+    compute_top_stems, filter_branch_refs, format_commit_timestamp, git_change_short_name,
+    is_favorite_branch_ref, is_hidden_log_file, render_commit_graph_row,
 };
 use crate::layout::{
     BOTTOM_HEIGHT_MAX, BOTTOM_HEIGHT_MIN, GIT_CHANGES_WIDTH_DEFAULT, GIT_CHANGES_WIDTH_MAX,
@@ -224,6 +225,8 @@ pub struct Workbench {
     _log_ref_search_subscription: Subscription,
     log_text_search: Entity<InputState>,
     _log_text_search_subscription: Subscription,
+    log_branch_input: Entity<InputState>,
+    _log_branch_input_subscription: Subscription,
     log_author_input: Entity<InputState>,
     _log_author_input_subscription: Subscription,
     log_path_input: Entity<InputState>,
@@ -470,6 +473,11 @@ struct GitLogState {
     case_sensitive: bool,
     date: x_idea_git::LogDateFilter,
     open_filter_menu: Option<LogFilterMenu>,
+    branch_submenu: Option<BranchMenuGroup>,
+    branch_favorites_added: BTreeSet<String>,
+    branch_favorites_removed: BTreeSet<String>,
+    branch_submenu_scroll: UniformListScrollHandle,
+    branch_search_scroll: UniformListScrollHandle,
     selected_oid: Option<String>,
     selected_changed_path: Option<PathBuf>,
     details_request: u64,
@@ -511,6 +519,11 @@ impl Default for GitLogState {
             case_sensitive: false,
             date: x_idea_git::LogDateFilter::All,
             open_filter_menu: None,
+            branch_submenu: None,
+            branch_favorites_added: BTreeSet::new(),
+            branch_favorites_removed: BTreeSet::new(),
+            branch_submenu_scroll: UniformListScrollHandle::new(),
+            branch_search_scroll: UniformListScrollHandle::new(),
             selected_oid: None,
             selected_changed_path: None,
             details_request: 0,
@@ -811,6 +824,31 @@ impl Workbench {
                     cx.notify();
                 }
             });
+        let log_branch_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索分支或标签…"));
+        let log_branch_input_subscription =
+            cx.subscribe(&log_branch_input, |workbench, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let query = workbench
+                        .log_branch_input
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .to_owned();
+                    if let GitLogRefsView::Ready(snapshot) = &workbench.git_log.refs {
+                        if let Some(first) = filter_branch_refs(snapshot, &query).into_iter().next()
+                        {
+                            workbench.git_log.scope = x_idea_git::LogRefScope::Ref(first.full_name);
+                            workbench.git_log.open_filter_menu = None;
+                            workbench.git_log.branch_submenu = None;
+                            workbench.request_git_log_page(false, cx);
+                            cx.notify();
+                        }
+                    }
+                } else if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
         let log_author_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索作者名或邮箱…"));
         let log_author_input_subscription =
@@ -946,6 +984,8 @@ impl Workbench {
             _log_ref_search_subscription: log_ref_search_subscription,
             log_text_search,
             _log_text_search_subscription: log_text_search_subscription,
+            log_branch_input,
+            _log_branch_input_subscription: log_branch_input_subscription,
             log_author_input,
             _log_author_input_subscription: log_author_input_subscription,
             log_path_input,
@@ -1867,12 +1907,56 @@ impl Workbench {
 
     fn select_log_scope(&mut self, scope: x_idea_git::LogRefScope, cx: &mut Context<Self>) {
         self.git_log.open_filter_menu = None;
+        self.git_log.branch_submenu = None;
         if self.git_log.scope == scope {
             self.git_log.scope = x_idea_git::LogRefScope::All;
         } else {
             self.git_log.scope = scope;
         }
         self.request_git_log_page(false, cx);
+        cx.notify();
+    }
+
+    fn apply_log_branch_scope(
+        &mut self,
+        scope: x_idea_git::LogRefScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.git_log.scope = scope;
+        self.git_log.open_filter_menu = None;
+        self.git_log.branch_submenu = None;
+        self.log_branch_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.request_git_log_page(false, cx);
+        cx.notify();
+    }
+
+    fn toggle_branch_favorite(&mut self, reference: &x_idea_git::LogRef, cx: &mut Context<Self>) {
+        let is_fav = match &self.git_log.refs {
+            GitLogRefsView::Ready(snapshot) => is_favorite_branch_ref(
+                snapshot,
+                reference,
+                &self.git_log.branch_favorites_added,
+                &self.git_log.branch_favorites_removed,
+            ),
+            _ => false,
+        };
+        if is_fav {
+            self.git_log
+                .branch_favorites_added
+                .remove(&reference.full_name);
+            self.git_log
+                .branch_favorites_removed
+                .insert(reference.full_name.clone());
+        } else {
+            self.git_log
+                .branch_favorites_removed
+                .remove(&reference.full_name);
+            self.git_log
+                .branch_favorites_added
+                .insert(reference.full_name.clone());
+        }
         cx.notify();
     }
 
@@ -1921,7 +2005,10 @@ impl Workbench {
         self.git_log.case_sensitive = false;
         self.git_log.date = x_idea_git::LogDateFilter::All;
         self.git_log.open_filter_menu = None;
+        self.git_log.branch_submenu = None;
         self.log_text_search
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.log_branch_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.log_author_input
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -2864,6 +2951,7 @@ impl Workbench {
         }
         if event.keystroke.key == "escape" && self.git_log.open_filter_menu.is_some() {
             self.git_log.open_filter_menu = None;
+            self.git_log.branch_submenu = None;
             cx.notify();
             return;
         }
@@ -5855,10 +5943,14 @@ impl Workbench {
                     self.git_log.scope != x_idea_git::LogRefScope::All
                         || open_menu == Some(LogFilterMenu::Branch),
                     theme,
-                    cx.listener(|this, _, _, cx| {
-                        this.git_log.open_filter_menu = (this.git_log.open_filter_menu
-                            != Some(LogFilterMenu::Branch))
-                        .then_some(LogFilterMenu::Branch);
+                    cx.listener(|this, _, window, cx| {
+                        let opening = this.git_log.open_filter_menu != Some(LogFilterMenu::Branch);
+                        this.git_log.open_filter_menu = opening.then_some(LogFilterMenu::Branch);
+                        this.git_log.branch_submenu = None;
+                        if opening {
+                            this.log_branch_input
+                                .update(cx, |input, cx| input.set_value("", window, cx));
+                        }
                         cx.notify();
                     }),
                 ))
@@ -5870,6 +5962,7 @@ impl Workbench {
                     cx.listener(|this, _, window, cx| {
                         let opening = this.git_log.open_filter_menu != Some(LogFilterMenu::User);
                         this.git_log.open_filter_menu = opening.then_some(LogFilterMenu::User);
+                        this.git_log.branch_submenu = None;
                         if opening {
                             this.log_author_input
                                 .update(cx, |input, cx| input.set_value("", window, cx));
@@ -5887,6 +5980,7 @@ impl Workbench {
                         this.git_log.open_filter_menu = (this.git_log.open_filter_menu
                             != Some(LogFilterMenu::Date))
                         .then_some(LogFilterMenu::Date);
+                        this.git_log.branch_submenu = None;
                         cx.notify();
                     }),
                 ))
@@ -5898,6 +5992,7 @@ impl Workbench {
                     cx.listener(|this, _, window, cx| {
                         let opening = this.git_log.open_filter_menu != Some(LogFilterMenu::Paths);
                         this.git_log.open_filter_menu = opening.then_some(LogFilterMenu::Paths);
+                        this.git_log.branch_submenu = None;
                         if opening {
                             let existing = this.git_log.path_filter.clone().unwrap_or_default();
                             this.log_path_input
@@ -5925,7 +6020,19 @@ impl Workbench {
                             })),
                     )
                 })
-                .child(div().flex_1())
+                .child(
+                    div()
+                        .id("log-filter-bar-blank")
+                        .flex_1()
+                        .h_full()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.git_log.open_filter_menu.is_some() {
+                                this.git_log.open_filter_menu = None;
+                                this.git_log.branch_submenu = None;
+                                cx.notify();
+                            }
+                        })),
+                )
                 .child(
                     git_small_icon_button("log-refresh", IconName::RefreshCw, false, theme)
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -6173,9 +6280,14 @@ impl Workbench {
                     div()
                         .id("log-filter-backdrop")
                         .absolute()
-                        .inset_0()
+                        .top(px(30.))
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .occlude()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.git_log.open_filter_menu = None;
+                            this.git_log.branch_submenu = None;
                             cx.notify();
                         })),
                 )
@@ -6216,75 +6328,698 @@ impl Workbench {
 
         match menu {
             LogFilterMenu::Branch => {
-                container = container
+                let search = self.log_branch_input.read(cx).value().trim().to_owned();
+                let current_scope = self.git_log.scope.clone();
+                let all_selected = current_scope == x_idea_git::LogRefScope::All;
+                let head_selected = current_scope == x_idea_git::LogRefScope::Head;
+                let star_gold = 0xe5b53b;
+
+                let search_row = div()
+                    .flex_none()
+                    .h(px(43.))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(rgb(theme.border))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .items_center()
+                            .gap_1()
+                            .h(px(26.))
+                            .px_2()
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(rgb(if search.is_empty() {
+                                theme.border_strong
+                            } else {
+                                theme.accent
+                            }))
+                            .bg(rgb(theme.editor))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(rgb(theme.muted))
+                                    .child(Icon::new(IconName::Search).xsmall()),
+                            )
+                            .child(
+                                div().flex_1().min_w(px(0.)).child(
+                                    Input::new(&self.log_branch_input)
+                                        .appearance(false)
+                                        .xsmall(),
+                                ),
+                            )
+                            .when(!search.is_empty(), |box_row| {
+                                box_row.child(
+                                    div()
+                                        .id("pop-branch-search-clear")
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px(16.))
+                                        .h(px(16.))
+                                        .rounded(px(8.))
+                                        .bg(rgb(theme.hover))
+                                        .text_color(rgb(theme.muted))
+                                        .cursor_pointer()
+                                        .child(Icon::new(IconName::X).xsmall())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.log_branch_input.update(cx, |input, cx| {
+                                                input.set_value("", window, cx)
+                                            });
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    );
+
+                if !search.is_empty() {
+                    let matches: Vec<x_idea_git::LogRef> = match &self.git_log.refs {
+                        GitLogRefsView::Ready(snapshot) => filter_branch_refs(snapshot, &search),
+                        _ => Vec::new(),
+                    };
+                    let match_count = matches.len();
+                    let list_h = ((match_count.min(7) as f32) * 28.).max(28.);
+                    let matches_rc = std::rc::Rc::new(matches);
+                    let active_scope = current_scope.clone();
+                    let list_body: AnyElement = if match_count == 0 {
+                        div()
+                            .px_3()
+                            .py_3()
+                            .text_size(px(11.5))
+                            .text_color(rgb(theme.muted))
+                            .child("没有匹配的分支或标签")
+                            .into_any_element()
+                    } else {
+                        let list = uniform_list(
+                            "pop-branch-search-list",
+                            match_count,
+                            cx.processor(
+                                move |_wb, visible_range: std::ops::Range<usize>, _, cx| {
+                                    let mut rendered = Vec::with_capacity(visible_range.len());
+                                    for ix in visible_range {
+                                        let Some(r) = matches_rc.get(ix) else {
+                                            continue;
+                                        };
+                                        let scope =
+                                            x_idea_git::LogRefScope::Ref(r.full_name.clone());
+                                        let is_sel = active_scope == scope;
+                                        let (badge_label, badge_color) = match r.kind {
+                                            x_idea_git::LogRefKind::Local => ("Local", 0x2e9b5f),
+                                            x_idea_git::LogRefKind::Remote => ("Remote", 0x6a7fd8),
+                                            x_idea_git::LogRefKind::Tag => ("Tag", 0xb08a1f),
+                                        };
+                                        rendered.push(
+                                            div()
+                                                .id(format!("pop-branch-match-{ix}"))
+                                                .w_full()
+                                                .flex()
+                                                .flex_none()
+                                                .items_center()
+                                                .gap_2()
+                                                .h(px(28.))
+                                                .pl_2()
+                                                .pr(px(14.))
+                                                .rounded(px(5.))
+                                                .cursor_pointer()
+                                                .when(is_sel, |row| row.bg(rgb(theme.selected)))
+                                                .hover(move |row| row.bg(rgb(theme.selected)))
+                                                .child(
+                                                    div()
+                                                        .w(px(14.))
+                                                        .flex_none()
+                                                        .text_color(rgb(theme.accent))
+                                                        .when(is_sel, |c| {
+                                                            c.child(
+                                                                Icon::new(IconName::Check).xsmall(),
+                                                            )
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.))
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_ellipsis()
+                                                        .text_size(px(12.))
+                                                        .text_color(rgb(theme.text))
+                                                        .when(is_sel, |t| {
+                                                            t.font_weight(FontWeight::MEDIUM)
+                                                        })
+                                                        .child(r.display_name.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .px(px(5.))
+                                                        .py(px(1.))
+                                                        .rounded(px(4.))
+                                                        .bg(rgb(theme.hover))
+                                                        .text_size(px(10.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(badge_color))
+                                                        .child(badge_label),
+                                                )
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.apply_log_branch_scope(
+                                                            scope.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .into_any_element(),
+                                        );
+                                    }
+                                    rendered
+                                },
+                            ),
+                        )
+                        .size_full()
+                        .track_scroll(&self.git_log.branch_search_scroll);
+
+                        div()
+                            .px(px(6.))
+                            .pb_1()
+                            .child(
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .h(px(list_h))
+                                    .child(list)
+                                    .vertical_scrollbar(&self.git_log.branch_search_scroll),
+                            )
+                            .into_any_element()
+                    };
+
+                    return div()
+                        .id("log-filter-popover")
+                        .absolute()
+                        .top(px(32.))
+                        .left(left_offset)
+                        .w(px(300.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(theme.border_strong))
+                        .bg(rgb(theme.background))
+                        .shadow_md()
+                        .occlude()
+                        .flex()
+                        .flex_col()
+                        .child(search_row)
+                        .child(
+                            div()
+                                .flex_none()
+                                .px_3()
+                                .pt(px(6.))
+                                .pb(px(3.))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme.muted))
+                                .child(format!("匹配结果 · {match_count} 项")),
+                        )
+                        .child(list_body)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_between()
+                                .h(px(26.))
+                                .px_3()
+                                .border_t_1()
+                                .border_color(rgb(theme.border))
+                                .text_size(px(10.5))
+                                .text_color(rgb(theme.muted))
+                                .child("↵ 选中首项 · Esc 关闭"),
+                        )
+                        .into_any_element();
+                }
+
+                // Default IDEA-style structured view: All + Favorites + Group Submenus
+                let (favorite_refs, groups) = match &self.git_log.refs {
+                    GitLogRefsView::Ready(snapshot) => (
+                        collect_favorite_branch_refs(
+                            snapshot,
+                            &self.git_log.branch_favorites_added,
+                            &self.git_log.branch_favorites_removed,
+                        ),
+                        collect_branch_menu_groups(snapshot),
+                    ),
+                    _ => (Vec::new(), Vec::new()),
+                };
+
+                let all_row = div()
+                    .flex_none()
+                    .h(px(35.))
+                    .px(px(6.))
+                    .flex()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(rgb(theme.border))
                     .child(
                         div()
                             .id("pop-branch-all")
+                            .w_full()
+                            .flex()
+                            .flex_1()
+                            .items_center()
+                            .gap_2()
+                            .h(px(26.))
                             .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .text_size(px(12.))
-                            .hover(move |r| r.bg(rgb(theme.hover)))
+                            .rounded(px(5.))
                             .cursor_pointer()
-                            .child("全部分支")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.git_log.scope = x_idea_git::LogRefScope::All;
-                                this.git_log.open_filter_menu = None;
-                                this.request_git_log_page(false, cx);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("pop-branch-head")
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .text_size(px(12.))
-                            .hover(move |r| r.bg(rgb(theme.hover)))
-                            .cursor_pointer()
-                            .child("HEAD (当前分支)")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.select_log_scope(x_idea_git::LogRefScope::Head, cx);
+                            .when(all_selected, |r| r.bg(rgb(theme.selected)))
+                            .hover(move |r| r.bg(rgb(theme.selected)))
+                            .child(
+                                div()
+                                    .w(px(14.))
+                                    .flex_none()
+                                    .text_color(rgb(theme.accent))
+                                    .when(all_selected, |c| {
+                                        c.child(Icon::new(IconName::Check).xsmall())
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme.text))
+                                    .when(all_selected, |t| t.font_weight(FontWeight::MEDIUM))
+                                    .child("全部分支"),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.apply_log_branch_scope(
+                                    x_idea_git::LogRefScope::All,
+                                    window,
+                                    cx,
+                                );
                             })),
                     );
-                if let GitLogRefsView::Ready(snapshot) = &self.git_log.refs {
-                    let branch_rows = snapshot
-                        .local
-                        .iter()
-                        .chain(snapshot.remote.iter())
-                        .take(15)
-                        .enumerate()
-                        .map(|(i, r)| {
-                            let scope = x_idea_git::LogRefScope::Ref(r.full_name.clone());
+
+                let mut fav_rows: Vec<AnyElement> = Vec::with_capacity(favorite_refs.len() + 1);
+                fav_rows.push(
+                    div()
+                        .id("pop-branch-head")
+                        .w_full()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_2()
+                        .h(px(26.))
+                        .px_2()
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .when(head_selected, |r| r.bg(rgb(theme.selected)))
+                        .hover(move |r| r.bg(rgb(theme.selected)))
+                        .child(
                             div()
-                                .id(format!("pop-branch-{i}"))
-                                .px_2()
-                                .py_1()
-                                .rounded_sm()
+                                .w(px(14.))
+                                .flex_none()
+                                .text_size(px(12.))
+                                .text_color(rgb(star_gold))
+                                .child("★"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
                                 .text_size(px(12.))
-                                .hover(move |row| row.bg(rgb(theme.hover)))
-                                .cursor_pointer()
-                                .child(r.display_name.clone())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.select_log_scope(scope.clone(), cx);
-                                }))
-                                .into_any_element()
+                                .text_color(rgb(theme.text))
+                                .when(head_selected, |t| t.font_weight(FontWeight::MEDIUM))
+                                .child("HEAD (当前分支)"),
+                        )
+                        .when(head_selected, |r| {
+                            r.child(
+                                div()
+                                    .flex_none()
+                                    .text_color(rgb(theme.accent))
+                                    .child(Icon::new(IconName::Check).xsmall()),
+                            )
                         })
-                        .collect::<Vec<_>>();
-                    container = container.child(
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.apply_log_branch_scope(x_idea_git::LogRefScope::Head, window, cx);
+                        }))
+                        .into_any_element(),
+                );
+
+                for (i, r) in favorite_refs.iter().enumerate() {
+                    let scope = x_idea_git::LogRefScope::Ref(r.full_name.clone());
+                    let is_sel = current_scope == scope;
+                    let r_star = r.clone();
+                    fav_rows.push(
                         div()
-                            .id("pop-branch-scroll")
+                            .id(format!("pop-branch-fav-{i}"))
+                            .w_full()
                             .flex()
-                            .flex_col()
-                            .max_h(px(170.))
-                            .overflow_scroll()
-                            .children(branch_rows),
+                            .flex_none()
+                            .items_center()
+                            .gap_2()
+                            .h(px(26.))
+                            .px_2()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .when(is_sel, |row| row.bg(rgb(theme.selected)))
+                            .hover(move |row| row.bg(rgb(theme.selected)))
+                            .child(
+                                div()
+                                    .id(format!("pop-branch-fav-star-{i}"))
+                                    .w(px(14.))
+                                    .flex_none()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(star_gold))
+                                    .cursor_pointer()
+                                    .child("★")
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_branch_favorite(&r_star, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme.text))
+                                    .when(is_sel, |t| t.font_weight(FontWeight::MEDIUM))
+                                    .child(r.display_name.clone()),
+                            )
+                            .when(is_sel, |row| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .text_color(rgb(theme.accent))
+                                        .child(Icon::new(IconName::Check).xsmall()),
+                                )
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.apply_log_branch_scope(scope.clone(), window, cx);
+                            }))
+                            .into_any_element(),
                     );
                 }
+
+                let fav_count = fav_rows.len();
+                let favs_h = ((fav_count as f32) * 26. + (fav_count.saturating_sub(1) as f32) + 4.)
+                    .min(110.);
+                let favorites_section = div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .border_b_1()
+                    .border_color(rgb(theme.border))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .h(px(24.))
+                            .pl(px(36.))
+                            .pr_3()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme.muted))
+                            .child("常用 (Favorites)"),
+                    )
+                    .child(
+                        div()
+                            .id("pop-branch-favs-scroll")
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .h(px(favs_h))
+                            .px(px(6.))
+                            .pb_1()
+                            .overflow_scroll()
+                            .children(fav_rows),
+                    );
+
+                let active_submenu = self.git_log.branch_submenu.clone();
+                let group_rows = groups
+                    .iter()
+                    .enumerate()
+                    .map(|(gi, (group, refs))| {
+                        let is_open = active_submenu.as_ref() == Some(group);
+                        let group_click = group.clone();
+                        let group_hover = group.clone();
+                        div()
+                            .id(format!("pop-branch-group-{gi}"))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_2()
+                            .h(px(28.))
+                            .px_2()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .when(is_open, |r| r.bg(rgb(theme.selected)))
+                            .hover(move |r| r.bg(rgb(theme.selected)))
+                            .child(div().w(px(14.)).flex_none())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme.text))
+                                    .when(is_open, |t| t.font_weight(FontWeight::MEDIUM))
+                                    .child(group.label()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(theme.muted))
+                                    .child(refs.len().to_string()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(rgb(theme.muted))
+                                    .child(Icon::new(IconName::ChevronRight).xsmall()),
+                            )
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if *hovered
+                                    && this.git_log.branch_submenu.as_ref() != Some(&group_hover)
+                                {
+                                    this.git_log.branch_submenu = Some(group_hover.clone());
+                                    this.git_log
+                                        .branch_submenu_scroll
+                                        .scroll_to_item(0, ScrollStrategy::Top);
+                                    cx.notify();
+                                }
+                            }))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.git_log.branch_submenu.as_ref() == Some(&group_click) {
+                                    this.git_log.branch_submenu = None;
+                                } else {
+                                    this.git_log.branch_submenu = Some(group_click.clone());
+                                    this.git_log
+                                        .branch_submenu_scroll
+                                        .scroll_to_item(0, ScrollStrategy::Top);
+                                }
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    })
+                    .collect::<Vec<_>>();
+
+                let main_panel = div()
+                    .w(px(222.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(theme.border_strong))
+                    .bg(rgb(theme.background))
+                    .shadow_md()
+                    .occlude()
+                    .flex()
+                    .flex_col()
+                    .child(search_row)
+                    .child(all_row)
+                    .child(favorites_section)
+                    .child(if group_rows.is_empty() {
+                        div()
+                            .px_3()
+                            .py_2()
+                            .text_size(px(11.5))
+                            .text_color(rgb(theme.muted))
+                            .child("暂无分支或标签")
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .px(px(6.))
+                            .py_1()
+                            .children(group_rows)
+                            .into_any_element()
+                    });
+
+                let submenu_panel = active_submenu.and_then(|open_group| {
+                    let (group_index, (_, refs)) = groups
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (g, _))| g == &open_group)?;
+                    if refs.is_empty() {
+                        return None;
+                    }
+                    let count = refs.len();
+                    let list_h = ((count.min(8) as f32) * 28.).max(28.);
+                    // 严格按固定高度累加：main 上边框(1) + search(43) + all(35) + 常用标题(24) + 常用列表(favs_h) + 分隔线(1) + 分组上内边距(4)
+                    // 对齐 IDEA 红框规则：二级弹框外框顶边直接与对应一级分组行高亮条顶边 0px 齐平
+                    let group_row_y =
+                        1. + 43. + 35. + 24. + favs_h + 1. + 4. + (group_index as f32) * 29.;
+                    let ideal_top = group_row_y.max(0.);
+                    let submenu_total_h = list_h + 10.;
+                    let top_offset = if self.workspace_zoom == WorkspaceZoom::BottomMaximized {
+                        ideal_top
+                    } else {
+                        let max_visible_h =
+                            (f32::from(clamp_bottom_height(self.settings.ui.bottom_height)) - 72.)
+                                .max(120.);
+                        ideal_top.min((max_visible_h - submenu_total_h).max(0.))
+                    };
+                    let refs_rc = std::rc::Rc::new(refs.clone());
+                    let active_scope = current_scope.clone();
+                    let list = uniform_list(
+                        "pop-branch-submenu-list",
+                        count,
+                        cx.processor(move |wb, visible_range: std::ops::Range<usize>, _, cx| {
+                            let mut rendered = Vec::with_capacity(visible_range.len());
+                            for ix in visible_range {
+                                let Some(r) = refs_rc.get(ix) else {
+                                    continue;
+                                };
+                                let scope = x_idea_git::LogRefScope::Ref(r.full_name.clone());
+                                let is_sel = active_scope == scope;
+                                let is_fav = match &wb.git_log.refs {
+                                    GitLogRefsView::Ready(snapshot) => is_favorite_branch_ref(
+                                        snapshot,
+                                        r,
+                                        &wb.git_log.branch_favorites_added,
+                                        &wb.git_log.branch_favorites_removed,
+                                    ),
+                                    _ => false,
+                                };
+                                let r_star = r.clone();
+                                rendered.push(
+                                    div()
+                                        .id(format!("pop-branch-sub-{ix}"))
+                                        .w_full()
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .gap_2()
+                                        .h(px(28.))
+                                        .pl_2()
+                                        .pr(px(14.))
+                                        .rounded(px(5.))
+                                        .cursor_pointer()
+                                        .when(is_sel, |row| row.bg(rgb(theme.selected)))
+                                        .hover(move |row| row.bg(rgb(theme.selected)))
+                                        .child(
+                                            div()
+                                                .id(format!("pop-branch-sub-star-{ix}"))
+                                                .w(px(14.))
+                                                .flex_none()
+                                                .text_size(px(12.))
+                                                .text_color(rgb(if is_fav {
+                                                    star_gold
+                                                } else {
+                                                    theme.muted
+                                                }))
+                                                .cursor_pointer()
+                                                .child(if is_fav { "★" } else { "☆" })
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_branch_favorite(&r_star, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(12.))
+                                                .text_color(rgb(theme.text))
+                                                .when(is_sel, |t| t.font_weight(FontWeight::MEDIUM))
+                                                .child(r.display_name.clone()),
+                                        )
+                                        .when(is_sel, |row| {
+                                            row.child(
+                                                div()
+                                                    .flex_none()
+                                                    .text_color(rgb(theme.accent))
+                                                    .child(Icon::new(IconName::Check).xsmall()),
+                                            )
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.apply_log_branch_scope(scope.clone(), window, cx);
+                                        }))
+                                        .into_any_element(),
+                                );
+                            }
+                            rendered
+                        }),
+                    )
+                    .size_full()
+                    .track_scroll(&self.git_log.branch_submenu_scroll);
+
+                    Some(
+                        div()
+                            .mt(px(top_offset))
+                            .w(px(272.))
+                            .py_1()
+                            .px(px(6.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(rgb(theme.border_strong))
+                            .bg(rgb(theme.background))
+                            .shadow_md()
+                            .occlude()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .h(px(list_h))
+                                    .child(list)
+                                    .vertical_scrollbar(&self.git_log.branch_submenu_scroll),
+                            ),
+                    )
+                });
+
+                return div()
+                    .id("log-filter-popover")
+                    .absolute()
+                    .top(px(32.))
+                    .left(left_offset)
+                    .flex()
+                    .items_start()
+                    .child(main_panel)
+                    .when_some(submenu_panel, |wrap, sub| wrap.child(sub))
+                    .into_any_element();
             }
             LogFilterMenu::User => {
                 let search = self.log_author_input.read(cx).value().trim().to_owned();

@@ -3,7 +3,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use x_idea_git::{ChangeKind, CommitFileChange, GraphRow};
+use x_idea_git::{ChangeKind, CommitFileChange, GraphRow, LogRef, LogRefKind, LogRefsSnapshot};
 
 pub const LOG_REFS_WIDTH_DEFAULT: u16 = 220;
 pub const LOG_REFS_WIDTH_MIN: u16 = 160;
@@ -463,14 +463,146 @@ pub fn is_hidden_log_file(path: &PathBuf) -> bool {
         .is_some_and(|name| x_idea_workspace::DEFAULT_HIDDEN_FILES.contains(&name))
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) enum BranchMenuGroup {
+    Local,
+    Remote(String),
+    Tags,
+}
+
+impl BranchMenuGroup {
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Self::Local => "Local".to_owned(),
+            Self::Remote(remote) => format!("{remote}/..."),
+            Self::Tags => "Tags".to_owned(),
+        }
+    }
+}
+
+/// Groups repository refs for the IDEA-style Branch filter popover:
+/// `Local`, each remote (`origin/...`, etc. with `origin` first), and `Tags`.
+pub(crate) fn collect_branch_menu_groups(
+    snapshot: &LogRefsSnapshot,
+) -> Vec<(BranchMenuGroup, Vec<LogRef>)> {
+    let mut groups = Vec::new();
+    if !snapshot.local.is_empty() {
+        groups.push((BranchMenuGroup::Local, snapshot.local.clone()));
+    }
+
+    let mut remotes: BTreeMap<String, Vec<LogRef>> = BTreeMap::new();
+    for r in &snapshot.remote {
+        let remote_name = r
+            .display_name
+            .split_once('/')
+            .map(|(remote, _)| remote.to_owned())
+            .unwrap_or_else(|| "remote".to_owned());
+        remotes.entry(remote_name).or_default().push(r.clone());
+    }
+    if let Some(origin_refs) = remotes.remove("origin") {
+        groups.push((BranchMenuGroup::Remote("origin".to_owned()), origin_refs));
+    }
+    for (remote_name, refs) in remotes {
+        groups.push((BranchMenuGroup::Remote(remote_name), refs));
+    }
+
+    if !snapshot.tags.is_empty() {
+        groups.push((BranchMenuGroup::Tags, snapshot.tags.clone()));
+    }
+    groups
+}
+
+/// Default IDEA-like favorites: the checked-out local branch and its matching `origin/<branch>`.
+pub(crate) fn is_default_favorite_ref(snapshot: &LogRefsSnapshot, reference: &LogRef) -> bool {
+    if reference.kind == LogRefKind::Local && reference.is_current {
+        return true;
+    }
+    if reference.kind == LogRefKind::Remote {
+        if let Some(current) = snapshot.local.iter().find(|r| r.is_current) {
+            return reference.display_name == format!("origin/{}", current.display_name);
+        }
+    }
+    false
+}
+
+pub(crate) fn is_favorite_branch_ref(
+    snapshot: &LogRefsSnapshot,
+    reference: &LogRef,
+    added: &BTreeSet<String>,
+    removed: &BTreeSet<String>,
+) -> bool {
+    added.contains(&reference.full_name)
+        || (is_default_favorite_ref(snapshot, reference) && !removed.contains(&reference.full_name))
+}
+
+pub(crate) fn collect_favorite_branch_refs(
+    snapshot: &LogRefsSnapshot,
+    added: &BTreeSet<String>,
+    removed: &BTreeSet<String>,
+) -> Vec<LogRef> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for r in snapshot
+        .local
+        .iter()
+        .chain(snapshot.remote.iter())
+        .chain(snapshot.tags.iter())
+    {
+        if is_favorite_branch_ref(snapshot, r, added, removed) && seen.insert(r.full_name.clone()) {
+            out.push(r.clone());
+        }
+    }
+    out
+}
+
+/// Cross-group case-insensitive search across Local, Remote, and Tags.
+/// Ranks exact / prefix matches ahead of mid-string matches.
+pub(crate) fn filter_branch_refs(snapshot: &LogRefsSnapshot, query: &str) -> Vec<LogRef> {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut matches: Vec<(u8, usize, LogRef)> = snapshot
+        .local
+        .iter()
+        .chain(snapshot.remote.iter())
+        .chain(snapshot.tags.iter())
+        .enumerate()
+        .filter_map(|(idx, r)| {
+            let name_lower = r.display_name.to_ascii_lowercase();
+            let short_lower = name_lower
+                .split_once('/')
+                .map(|(_, rest)| rest)
+                .unwrap_or(&name_lower);
+            let rank = if name_lower == needle || short_lower == needle {
+                0
+            } else if name_lower.starts_with(&needle) || short_lower.starts_with(&needle) {
+                1
+            } else if name_lower.contains(&needle) {
+                2
+            } else {
+                return None;
+            };
+            Some((rank, idx, r.clone()))
+        })
+        .collect();
+    matches.sort_by_key(|(rank, idx, _)| (*rank, *idx));
+    matches.into_iter().map(|(_, _, r)| r).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        ChangedFileRow, build_changed_files_tree, compact_ref_badges, format_commit_timestamp,
+        BranchMenuGroup, ChangedFileRow, build_changed_files_tree, collect_branch_menu_groups,
+        collect_favorite_branch_refs, compact_ref_badges, filter_branch_refs,
+        format_commit_timestamp,
     };
     use std::collections::BTreeSet;
     use std::path::PathBuf;
-    use x_idea_git::{ChangeKind, CommitFileChange, LogRefKind, RefDecoration};
+    use x_idea_git::{
+        ChangeKind, CommitFileChange, Head, LogRef, LogRefKind, LogRefsSnapshot, RefDecoration,
+        RepositoryIdentity, RepositorySnapshotId,
+    };
 
     fn file(path: &str) -> CommitFileChange {
         CommitFileChange {
@@ -571,5 +703,111 @@ mod tests {
         assert!(badges[0].combined_remote);
         assert!(badges[0].is_head);
         assert_eq!(badges[1].label, "v1.0");
+    }
+
+    #[test]
+    fn groups_favorites_and_searches_branches_like_idea() {
+        let head = Head::Attached {
+            reference: "refs/heads/main".to_owned(),
+            object: "aaa".to_owned(),
+        };
+        let snapshot = LogRefsSnapshot {
+            id: RepositorySnapshotId {
+                identity: RepositoryIdentity {
+                    common_dir: PathBuf::from("/tmp/.git"),
+                    git_dir: PathBuf::from("/tmp/.git"),
+                    worktree: PathBuf::from("/tmp"),
+                },
+                head: head.clone(),
+                index_fingerprint: None,
+                refs: Vec::new(),
+                read_epoch: 1,
+            },
+            head,
+            current_user: None,
+            local: vec![
+                LogRef {
+                    full_name: "refs/heads/main".to_owned(),
+                    display_name: "main".to_owned(),
+                    object: "aaa".to_owned(),
+                    kind: LogRefKind::Local,
+                    is_current: true,
+                },
+                LogRef {
+                    full_name: "refs/heads/feat/ui".to_owned(),
+                    display_name: "feat/ui".to_owned(),
+                    object: "bbb".to_owned(),
+                    kind: LogRefKind::Local,
+                    is_current: false,
+                },
+            ],
+            remote: vec![
+                LogRef {
+                    full_name: "refs/remotes/upstream/dev".to_owned(),
+                    display_name: "upstream/dev".to_owned(),
+                    object: "ccc".to_owned(),
+                    kind: LogRefKind::Remote,
+                    is_current: false,
+                },
+                LogRef {
+                    full_name: "refs/remotes/origin/main".to_owned(),
+                    display_name: "origin/main".to_owned(),
+                    object: "aaa".to_owned(),
+                    kind: LogRefKind::Remote,
+                    is_current: false,
+                },
+                LogRef {
+                    full_name: "refs/remotes/origin/copilot/ui".to_owned(),
+                    display_name: "origin/copilot/ui".to_owned(),
+                    object: "ddd".to_owned(),
+                    kind: LogRefKind::Remote,
+                    is_current: false,
+                },
+            ],
+            tags: vec![LogRef {
+                full_name: "refs/tags/v0.1.0".to_owned(),
+                display_name: "v0.1.0".to_owned(),
+                object: "eee".to_owned(),
+                kind: LogRefKind::Tag,
+                is_current: false,
+            }],
+        };
+
+        let groups = collect_branch_menu_groups(&snapshot);
+        assert_eq!(groups.len(), 4);
+        assert_eq!(groups[0].0, BranchMenuGroup::Local);
+        assert_eq!(groups[1].0, BranchMenuGroup::Remote("origin".to_owned()));
+        assert_eq!(groups[2].0, BranchMenuGroup::Remote("upstream".to_owned()));
+        assert_eq!(groups[3].0, BranchMenuGroup::Tags);
+
+        let mut added = BTreeSet::new();
+        let mut removed = BTreeSet::new();
+        let favs = collect_favorite_branch_refs(&snapshot, &added, &removed);
+        assert_eq!(
+            favs.iter()
+                .map(|r| r.display_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["main", "origin/main"]
+        );
+
+        added.insert("refs/heads/feat/ui".to_owned());
+        removed.insert("refs/remotes/origin/main".to_owned());
+        let favs2 = collect_favorite_branch_refs(&snapshot, &added, &removed);
+        assert_eq!(
+            favs2
+                .iter()
+                .map(|r| r.display_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["main", "feat/ui"]
+        );
+
+        let found = filter_branch_refs(&snapshot, "ui");
+        assert_eq!(
+            found
+                .iter()
+                .map(|r| r.display_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["feat/ui", "origin/copilot/ui"]
+        );
     }
 }
