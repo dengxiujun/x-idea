@@ -309,6 +309,9 @@ struct GitLogState {
     next_cursor: Option<x_idea_git::LogCursor>,
     is_shallow: bool,
     scope: x_idea_git::LogRefScope,
+    author_filter: Option<String>,
+    path_filter: Option<String>,
+    known_authors: Vec<(String, String)>,
     regex: bool,
     case_sensitive: bool,
     date: x_idea_git::LogDateFilter,
@@ -347,6 +350,9 @@ impl Default for GitLogState {
             next_cursor: None,
             is_shallow: false,
             scope: x_idea_git::LogRefScope::All,
+            author_filter: None,
+            path_filter: None,
+            known_authors: Vec::new(),
             regex: false,
             case_sensitive: false,
             date: x_idea_git::LogDateFilter::All,
@@ -652,22 +658,34 @@ impl Workbench {
                 }
             });
         let log_author_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入作者名或邮箱"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索作者名或邮箱…"));
         let log_author_input_subscription =
             cx.subscribe(&log_author_input, |workbench, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
+                    let value = workbench
+                        .log_author_input
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .to_owned();
+                    workbench.git_log.author_filter = (!value.is_empty()).then_some(value);
                     workbench.git_log.open_filter_menu = None;
                     workbench.request_git_log_page(false, cx);
+                    cx.notify();
                 } else if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
             });
-        let log_path_input = cx.new(|cx| InputState::new(window, cx).placeholder("例如 src/main"));
+        let log_path_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入目录或文件路径…"));
         let log_path_input_subscription =
             cx.subscribe(&log_path_input, |workbench, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
+                    let value = workbench.log_path_input.read(cx).value().trim().to_owned();
+                    workbench.git_log.path_filter = (!value.is_empty()).then_some(value);
                     workbench.git_log.open_filter_menu = None;
                     workbench.request_git_log_page(false, cx);
+                    cx.notify();
                 } else if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
@@ -1489,16 +1507,14 @@ impl Workbench {
 
     fn current_log_query(&self, cx: &App) -> x_idea_git::LogQuery {
         let text = self.log_text_search.read(cx).value().trim().to_owned();
-        let author = self.log_author_input.read(cx).value().trim().to_owned();
-        let path = self.log_path_input.read(cx).value().trim().to_owned();
         x_idea_git::LogQuery {
             scope: self.git_log.scope.clone(),
             text: (!text.is_empty()).then_some(text),
             regex: self.git_log.regex,
             case_sensitive: self.git_log.case_sensitive,
-            author: (!author.is_empty()).then_some(author),
+            author: self.git_log.author_filter.clone(),
             date: self.git_log.date,
-            path: (!path.is_empty()).then_some(path),
+            path: self.git_log.path_filter.clone(),
             limit: x_idea_git::DEFAULT_LOG_PAGE_SIZE,
         }
     }
@@ -1588,6 +1604,14 @@ impl Workbench {
                 workbench.git_log.commits_in_flight = false;
                 match result {
                     Ok(page) => {
+                        for commit in &page.commits {
+                            let pair = (commit.author_name.clone(), commit.author_email.clone());
+                            if !pair.0.is_empty()
+                                && !workbench.git_log.known_authors.contains(&pair)
+                            {
+                                workbench.git_log.known_authors.push(pair);
+                            }
+                        }
                         workbench.git_log.is_shallow = page.is_shallow;
                         workbench.git_log.has_more = page.has_more;
                         workbench.git_log.next_cursor = page.next_cursor;
@@ -1651,8 +1675,40 @@ impl Workbench {
         cx.notify();
     }
 
+    fn apply_log_author_filter(
+        &mut self,
+        author: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.git_log.author_filter = author
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        self.git_log.open_filter_menu = None;
+        self.log_author_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.request_git_log_page(false, cx);
+        cx.notify();
+    }
+
+    fn apply_log_path_filter(
+        &mut self,
+        path: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.git_log.path_filter = path.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        self.git_log.open_filter_menu = None;
+        self.log_path_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.request_git_log_page(false, cx);
+        cx.notify();
+    }
+
     fn clear_log_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.git_log.scope = x_idea_git::LogRefScope::All;
+        self.git_log.author_filter = None;
+        self.git_log.path_filter = None;
         self.git_log.regex = false;
         self.git_log.case_sensitive = false;
         self.git_log.date = x_idea_git::LogDateFilter::All;
@@ -2574,6 +2630,11 @@ impl Workbench {
             && event.keystroke.modifiers.alt
         {
             self.open_settings(cx);
+            return;
+        }
+        if event.keystroke.key == "escape" && self.git_log.open_filter_menu.is_some() {
+            self.git_log.open_filter_menu = None;
+            cx.notify();
             return;
         }
         if event.keystroke.key == "escape" && self.gear_menu_open && !self.settings_open {
@@ -5386,8 +5447,8 @@ impl Workbench {
 
     fn render_git_log_commits(&self, theme: WorkbenchTheme, cx: &mut Context<Self>) -> AnyElement {
         let open_menu = self.git_log.open_filter_menu;
-        let author_val = self.log_author_input.read(cx).value().trim().to_owned();
-        let path_val = self.log_path_input.read(cx).value().trim().to_owned();
+        let author_val = self.git_log.author_filter.as_deref().unwrap_or("");
+        let path_val = self.git_log.path_filter.as_deref().unwrap_or("");
         let text_val = self.log_text_search.read(cx).value().trim().to_owned();
         let has_any_filter = self.git_log.scope != x_idea_git::LogRefScope::All
             || !text_val.is_empty()
@@ -5515,10 +5576,13 @@ impl Workbench {
                     user_label,
                     !author_val.is_empty() || open_menu == Some(LogFilterMenu::User),
                     theme,
-                    cx.listener(|this, _, _, cx| {
-                        this.git_log.open_filter_menu = (this.git_log.open_filter_menu
-                            != Some(LogFilterMenu::User))
-                        .then_some(LogFilterMenu::User);
+                    cx.listener(|this, _, window, cx| {
+                        let opening = this.git_log.open_filter_menu != Some(LogFilterMenu::User);
+                        this.git_log.open_filter_menu = opening.then_some(LogFilterMenu::User);
+                        if opening {
+                            this.log_author_input
+                                .update(cx, |input, cx| input.set_value("", window, cx));
+                        }
                         cx.notify();
                     }),
                 ))
@@ -5540,10 +5604,14 @@ impl Workbench {
                     path_label,
                     !path_val.is_empty() || open_menu == Some(LogFilterMenu::Paths),
                     theme,
-                    cx.listener(|this, _, _, cx| {
-                        this.git_log.open_filter_menu = (this.git_log.open_filter_menu
-                            != Some(LogFilterMenu::Paths))
-                        .then_some(LogFilterMenu::Paths);
+                    cx.listener(|this, _, window, cx| {
+                        let opening = this.git_log.open_filter_menu != Some(LogFilterMenu::Paths);
+                        this.git_log.open_filter_menu = opening.then_some(LogFilterMenu::Paths);
+                        if opening {
+                            let existing = this.git_log.path_filter.clone().unwrap_or_default();
+                            this.log_path_input
+                                .update(cx, |input, cx| input.set_value(existing, window, cx));
+                        }
                         cx.notify();
                     }),
                 ))
@@ -5928,58 +5996,373 @@ impl Workbench {
                 }
             }
             LogFilterMenu::User => {
-                let mut authors: Vec<String> = self
+                let search = self.log_author_input.read(cx).value().trim().to_owned();
+                let search_lower = search.to_ascii_lowercase();
+                let active_author = self.git_log.author_filter.as_deref();
+                let current_user = match &self.git_log.refs {
+                    GitLogRefsView::Ready(snapshot) => snapshot.current_user.clone(),
+                    _ => None,
+                };
+                let filtered_authors: Vec<(String, String)> = self
                     .git_log
-                    .commits
+                    .known_authors
                     .iter()
-                    .map(|c| c.author_name.clone())
+                    .filter(|(name, email)| {
+                        search_lower.is_empty()
+                            || name.to_ascii_lowercase().contains(&search_lower)
+                            || email.to_ascii_lowercase().contains(&search_lower)
+                    })
+                    .cloned()
                     .collect();
-                authors.sort();
-                authors.dedup();
-                container = container
-                    .child(Input::new(&self.log_author_input).xsmall())
+
+                let search_row = div()
+                    .p_2()
+                    .border_b_1()
+                    .border_color(rgb(theme.border))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_1()
-                            .child(action_button("pop-user-apply", "筛选", theme).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.git_log.open_filter_menu = None;
-                                    this.request_git_log_page(false, cx);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(action_button("pop-user-clear", "清空", theme).on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.log_author_input
-                                        .update(cx, |i, cx| i.set_value("", window, cx));
-                                    this.git_log.open_filter_menu = None;
-                                    this.request_git_log_page(false, cx);
-                                    cx.notify();
-                                }),
-                            )),
-                    )
-                    .children(authors.into_iter().take(8).enumerate().map(|(i, author)| {
-                        let value = author.clone();
+                            .h(px(26.))
+                            .px_2()
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(rgb(if search.is_empty() {
+                                theme.border_strong
+                            } else {
+                                theme.accent
+                            }))
+                            .bg(rgb(theme.editor))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(rgb(theme.muted))
+                                    .child(Icon::new(IconName::Search).xsmall()),
+                            )
+                            .child(
+                                div().flex_1().min_w(px(0.)).child(
+                                    Input::new(&self.log_author_input)
+                                        .appearance(false)
+                                        .xsmall(),
+                                ),
+                            )
+                            .when(!search.is_empty(), |box_row| {
+                                box_row.child(
+                                    div()
+                                        .id("pop-user-search-clear")
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px(16.))
+                                        .h(px(16.))
+                                        .rounded(px(8.))
+                                        .bg(rgb(theme.hover))
+                                        .text_color(rgb(theme.muted))
+                                        .cursor_pointer()
+                                        .child(Icon::new(IconName::X).xsmall())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.log_author_input.update(cx, |input, cx| {
+                                                input.set_value("", window, cx)
+                                            });
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    );
+
+                let all_selected = active_author.is_none();
+                let mut quick_section = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .px(px(6.))
+                    .py_1()
+                    .border_b_1()
+                    .border_color(rgb(theme.border))
+                    .child(
+                        div()
+                            .id("pop-user-all")
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .h(px(26.))
+                            .px_2()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .when(all_selected, |r| r.bg(rgb(theme.selected)))
+                            .hover(move |r| r.bg(rgb(theme.hover)))
+                            .child(
+                                div()
+                                    .w(px(14.))
+                                    .flex_none()
+                                    .text_color(rgb(theme.accent))
+                                    .when(all_selected, |c| {
+                                        c.child(Icon::new(IconName::Check).xsmall())
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme.text))
+                                    .when(all_selected, |t| t.font_weight(FontWeight::MEDIUM))
+                                    .child("所有作者"),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.apply_log_author_filter(None, window, cx);
+                            })),
+                    );
+
+                if let Some(me) = current_user {
+                    let me_selected = active_author == Some(me.as_str());
+                    let me_click = me.clone();
+                    quick_section = quick_section.child(
+                        div()
+                            .id("pop-user-me")
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .h(px(26.))
+                            .px_2()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .when(me_selected, |r| r.bg(rgb(theme.selected)))
+                            .hover(move |r| r.bg(rgb(theme.hover)))
+                            .child(
+                                div()
+                                    .w(px(14.))
+                                    .flex_none()
+                                    .text_color(rgb(theme.accent))
+                                    .when(me_selected, |c| {
+                                        c.child(Icon::new(IconName::Check).xsmall())
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme.text))
+                                    .child("我 (me)"),
+                            )
+                            .child(
+                                div()
+                                    .max_w(px(110.))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme.muted))
+                                    .child(me),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.apply_log_author_filter(Some(me_click.clone()), window, cx);
+                            })),
+                    );
+                }
+
+                let author_rows = filtered_authors
+                    .into_iter()
+                    .take(20)
+                    .enumerate()
+                    .map(|(i, (name, email))| {
+                        let is_sel = active_author == Some(name.as_str());
+                        let initials = welcome_initials(&name);
+                        let avatar_bg = recent_tile_color(&name);
+                        let value = name.clone();
                         div()
                             .id(format!("pop-author-{i}"))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_2()
+                            .h(px(34.))
                             .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .text_size(px(12.))
-                            .hover(move |r| r.bg(rgb(theme.hover)))
+                            .rounded(px(5.))
                             .cursor_pointer()
-                            .child(author)
+                            .when(is_sel, |r| r.bg(rgb(theme.selected)))
+                            .hover(move |r| r.bg(rgb(theme.hover)))
+                            .child(
+                                div()
+                                    .w(px(14.))
+                                    .flex_none()
+                                    .text_color(rgb(theme.accent))
+                                    .when(is_sel, |c| c.child(Icon::new(IconName::Check).xsmall())),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(20.))
+                                    .h(px(20.))
+                                    .rounded(px(10.))
+                                    .flex_none()
+                                    .bg(rgb(avatar_bg))
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .child(initials),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(theme.text))
+                                            .when(is_sel, |t| t.font_weight(FontWeight::MEDIUM))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .child(name),
+                                    )
+                                    .when(!email.is_empty(), |col| {
+                                        col.child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .text_color(rgb(theme.muted))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .child(email),
+                                        )
+                                    }),
+                            )
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                let v = value.clone();
-                                this.log_author_input
-                                    .update(cx, |input, cx| input.set_value(v, window, cx));
-                                this.git_log.open_filter_menu = None;
-                                this.request_git_log_page(false, cx);
-                                cx.notify();
+                                this.apply_log_author_filter(Some(value.clone()), window, cx);
                             }))
-                    }));
+                            .into_any_element()
+                    })
+                    .collect::<Vec<_>>();
+
+                let custom_apply_row = (!search.is_empty()).then(|| {
+                    let query_apply = search.clone();
+                    div()
+                        .id("pop-user-apply-custom")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_2()
+                        .h(px(28.))
+                        .mx(px(6.))
+                        .mb_1()
+                        .px_2()
+                        .rounded(px(5.))
+                        .bg(rgb(theme.hover))
+                        .cursor_pointer()
+                        .hover(move |r| r.bg(rgb(theme.selected)))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(rgb(theme.accent))
+                                .child(Icon::new(IconName::Search).xsmall()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme.accent))
+                                .child(format!("按 \"{search}\" 筛选")),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(11.))
+                                .text_color(rgb(theme.muted))
+                                .child("↵"),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.apply_log_author_filter(Some(query_apply.clone()), window, cx);
+                        }))
+                });
+
+                let footer = div()
+                    .flex()
+                    .items_center()
+                    .h(px(26.))
+                    .px_3()
+                    .border_t_1()
+                    .border_color(rgb(theme.border))
+                    .text_size(px(10.5))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(rgb(theme.muted))
+                            .child("↵ 筛选 · Esc 关闭"),
+                    )
+                    .when(active_author.is_some() || !search.is_empty(), |bar| {
+                        bar.child(
+                            div()
+                                .id("pop-user-reset")
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme.accent))
+                                .cursor_pointer()
+                                .child("重置")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.apply_log_author_filter(None, window, cx);
+                                })),
+                        )
+                    });
+
+                return div()
+                    .id("log-filter-popover")
+                    .absolute()
+                    .top(px(32.))
+                    .left(left_offset)
+                    .w(px(276.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(theme.border_strong))
+                    .bg(rgb(theme.background))
+                    .shadow_md()
+                    .occlude()
+                    .flex()
+                    .flex_col()
+                    .child(search_row)
+                    .child(quick_section)
+                    .child(
+                        div()
+                            .px_3()
+                            .pt(px(6.))
+                            .pb(px(2.))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme.muted))
+                            .child("仓库作者"),
+                    )
+                    .child(if author_rows.is_empty() {
+                        div()
+                            .px_3()
+                            .py_2()
+                            .text_size(px(11.5))
+                            .text_color(rgb(theme.muted))
+                            .child("无匹配作者")
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id("pop-user-authors-scroll")
+                            .flex()
+                            .flex_col()
+                            .max_h(px(156.))
+                            .px(px(6.))
+                            .pb_1()
+                            .overflow_scroll()
+                            .children(author_rows)
+                            .into_any_element()
+                    })
+                    .when_some(custom_apply_row, |pop, row| pop.child(row))
+                    .child(footer)
+                    .into_any_element();
             }
             LogFilterMenu::Date => {
                 let options = [
@@ -6007,30 +6390,254 @@ impl Workbench {
                 }));
             }
             LogFilterMenu::Paths => {
-                container = container
-                    .child(Input::new(&self.log_path_input).xsmall())
+                let search = self.log_path_input.read(cx).value().trim().to_owned();
+                let active_path = self.git_log.path_filter.as_deref();
+                let root_dirs: Vec<String> = self
+                    .project
+                    .as_ref()
+                    .and_then(|p| p.children.get(&p.root))
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .filter(|e| e.kind == NodeKind::Directory)
+                            .map(|e| format!("{}/", e.name.to_string_lossy()))
+                            .take(8)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                let input_row =
+                    div()
+                        .p_2()
+                        .border_b_1()
+                        .border_color(rgb(theme.border))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .h(px(26.))
+                                .px_2()
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(rgb(if search.is_empty() {
+                                    theme.border_strong
+                                } else {
+                                    theme.accent
+                                }))
+                                .bg(rgb(theme.editor))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_color(rgb(theme.muted))
+                                        .child(Icon::new(IconName::Folder).xsmall()),
+                                )
+                                .child(div().flex_1().min_w(px(0.)).child(
+                                    Input::new(&self.log_path_input).appearance(false).xsmall(),
+                                ))
+                                .when(!search.is_empty(), |box_row| {
+                                    box_row.child(
+                                        div()
+                                            .id("pop-path-search-clear")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(16.))
+                                            .h(px(16.))
+                                            .rounded(px(8.))
+                                            .bg(rgb(theme.hover))
+                                            .text_color(rgb(theme.muted))
+                                            .cursor_pointer()
+                                            .child(Icon::new(IconName::X).xsmall())
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.log_path_input.update(cx, |input, cx| {
+                                                    input.set_value("", window, cx)
+                                                });
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
+                        );
+
+                let all_selected = active_path.is_none();
+                let mut quick_rows: Vec<AnyElement> = vec![
+                    div()
+                        .id("pop-path-all")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_2()
+                        .h(px(24.))
+                        .px_2()
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .when(all_selected, |r| r.bg(rgb(theme.selected)))
+                        .hover(move |r| r.bg(rgb(theme.hover)))
+                        .child(
+                            div()
+                                .w(px(14.))
+                                .flex_none()
+                                .text_color(rgb(theme.accent))
+                                .when(all_selected, |c| {
+                                    c.child(Icon::new(IconName::Check).xsmall())
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(theme.text))
+                                .child("全部路径"),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.apply_log_path_filter(None, window, cx);
+                        }))
+                        .into_any_element(),
+                ];
+                for (i, dir_name) in root_dirs.into_iter().enumerate() {
+                    let trimmed = dir_name.trim_end_matches('/').to_owned();
+                    let is_sel = active_path == Some(trimmed.as_str())
+                        || active_path == Some(dir_name.as_str());
+                    let click_val = trimmed.clone();
+                    quick_rows.push(
+                        div()
+                            .id(format!("pop-path-dir-{i}"))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_2()
+                            .h(px(24.))
+                            .px_2()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .when(is_sel, |r| r.bg(rgb(theme.selected)))
+                            .hover(move |r| r.bg(rgb(theme.hover)))
+                            .child(
+                                div()
+                                    .w(px(14.))
+                                    .flex_none()
+                                    .text_color(rgb(theme.accent))
+                                    .when(is_sel, |c| c.child(Icon::new(IconName::Check).xsmall())),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme.text_dim))
+                                    .child(dir_name),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.apply_log_path_filter(Some(click_val.clone()), window, cx);
+                            }))
+                            .into_any_element(),
+                    );
+                }
+
+                let custom_apply = (!search.is_empty()).then(|| {
+                    let apply_val = search.clone();
+                    div()
+                        .id("pop-path-apply-custom")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_2()
+                        .h(px(28.))
+                        .mx(px(6.))
+                        .mb_1()
+                        .px_2()
+                        .rounded(px(5.))
+                        .bg(rgb(theme.hover))
+                        .cursor_pointer()
+                        .hover(move |r| r.bg(rgb(theme.selected)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme.accent))
+                                .child(format!("按 \"{search}\" 筛选")),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(11.))
+                                .text_color(rgb(theme.muted))
+                                .child("↵"),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.apply_log_path_filter(Some(apply_val.clone()), window, cx);
+                        }))
+                });
+
+                let footer = div()
+                    .flex()
+                    .items_center()
+                    .h(px(26.))
+                    .px_3()
+                    .border_t_1()
+                    .border_color(rgb(theme.border))
+                    .text_size(px(10.5))
                     .child(
                         div()
+                            .flex_1()
+                            .text_color(rgb(theme.muted))
+                            .child("↵ 应用路径 · Esc 关闭"),
+                    )
+                    .when(active_path.is_some() || !search.is_empty(), |bar| {
+                        bar.child(
+                            div()
+                                .id("pop-path-reset")
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme.accent))
+                                .cursor_pointer()
+                                .child("重置")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.apply_log_path_filter(None, window, cx);
+                                })),
+                        )
+                    });
+
+                return div()
+                    .id("log-filter-popover")
+                    .absolute()
+                    .top(px(32.))
+                    .left(left_offset)
+                    .w(px(276.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(theme.border_strong))
+                    .bg(rgb(theme.background))
+                    .shadow_md()
+                    .occlude()
+                    .flex()
+                    .flex_col()
+                    .child(input_row)
+                    .child(
+                        div()
+                            .px_3()
+                            .pt(px(6.))
+                            .pb(px(2.))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme.muted))
+                            .child("快捷路径"),
+                    )
+                    .child(
+                        div()
+                            .id("pop-paths-scroll")
                             .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(action_button("pop-path-apply", "筛选", theme).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.git_log.open_filter_menu = None;
-                                    this.request_git_log_page(false, cx);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(action_button("pop-path-clear", "清空", theme).on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.log_path_input
-                                        .update(cx, |i, cx| i.set_value("", window, cx));
-                                    this.git_log.open_filter_menu = None;
-                                    this.request_git_log_page(false, cx);
-                                    cx.notify();
-                                }),
-                            )),
-                    );
+                            .flex_col()
+                            .max_h(px(148.))
+                            .px(px(6.))
+                            .pb_1()
+                            .overflow_scroll()
+                            .children(quick_rows),
+                    )
+                    .when_some(custom_apply, |pop, row| pop.child(row))
+                    .child(footer)
+                    .into_any_element();
             }
         }
         container.into_any_element()

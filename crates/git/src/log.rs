@@ -36,6 +36,7 @@ pub struct LogRef {
 pub struct LogRefsSnapshot {
     pub id: RepositorySnapshotId,
     pub head: Head,
+    pub current_user: Option<String>,
     pub local: Vec<LogRef>,
     pub remote: Vec<LogRef>,
     pub tags: Vec<LogRef>,
@@ -239,13 +240,24 @@ pub fn log_refs(root: impl AsRef<Path>) -> Result<LogRefsSnapshot, Error> {
     });
     remote.sort_by(|a, b| a.display_name.cmp(&b.display_name));
     tags.sort_by(|a, b| a.display_name.cmp(&b.display_name));
+    let current_user = read_git_user_name(snap.id.identity.worktree.as_path());
     Ok(LogRefsSnapshot {
         head: snap.id.head.clone(),
         id: snap.id,
+        current_user,
         local,
         remote,
         tags,
     })
+}
+
+fn read_git_user_name(worktree: &Path) -> Option<String> {
+    let (ok, bytes) = git(worktree, &["config", "--get", "user.name"]).ok()?;
+    if !ok {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&bytes).trim().to_owned();
+    (!name.is_empty()).then_some(name)
 }
 
 fn same_refs_state(left: &RepositorySnapshotId, right: &RepositorySnapshotId) -> bool {
