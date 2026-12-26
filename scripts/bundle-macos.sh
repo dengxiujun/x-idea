@@ -19,8 +19,11 @@ fi
 
 app="$root/dist/X IDEA.app"
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/x-idea"
+if [[ -f "$root/crates/app/assets/AppIcon.icns" ]]; then
+  cp "$root/crates/app/assets/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
+fi
 
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -35,6 +38,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <string>dev.xidea.ide</string>
   <key>CFBundleExecutable</key>
   <string>x-idea</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -51,4 +56,5 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
+touch "$app"
 echo "built $app"

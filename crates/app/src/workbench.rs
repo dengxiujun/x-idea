@@ -118,6 +118,33 @@ impl SettingsPage {
     }
 }
 
+const APP_ICON_DARK_PNG: &[u8] = include_bytes!("../assets/icon-dark-128.png");
+const APP_ICON_LIGHT_PNG: &[u8] = include_bytes!("../assets/icon-light-128.png");
+
+fn app_brand_icon(kind: ThemeKind) -> Arc<Image> {
+    use std::sync::OnceLock;
+    static DARK: OnceLock<Arc<Image>> = OnceLock::new();
+    static LIGHT: OnceLock<Arc<Image>> = OnceLock::new();
+    match kind {
+        ThemeKind::Dark => DARK
+            .get_or_init(|| {
+                Arc::new(Image::from_bytes(
+                    ImageFormat::Png,
+                    APP_ICON_DARK_PNG.to_vec(),
+                ))
+            })
+            .clone(),
+        ThemeKind::Light => LIGHT
+            .get_or_init(|| {
+                Arc::new(Image::from_bytes(
+                    ImageFormat::Png,
+                    APP_ICON_LIGHT_PNG.to_vec(),
+                ))
+            })
+            .clone(),
+    }
+}
+
 /// Documented placeholder categories. They stay visible but cannot be opened.
 const UNAVAILABLE_CATEGORIES: &[&str] = &["快捷键", "插件", "版本控制", "工具", "高级设置"];
 
@@ -3935,18 +3962,11 @@ impl Workbench {
                     .px_2()
                     .pb_3()
                     .child(
-                        div()
-                            .w(px(34.))
-                            .h(px(34.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_md()
-                            .bg(rgb(theme.accent))
-                            .text_color(rgb(0xffffff))
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::BOLD)
-                            .child("XI"),
+                        img(app_brand_icon(self.theme_kind))
+                            .w(px(36.))
+                            .h(px(36.))
+                            .rounded(px(8.))
+                            .flex_none(),
                     )
                     .child(
                         div()
