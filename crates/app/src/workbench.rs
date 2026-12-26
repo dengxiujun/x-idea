@@ -29,6 +29,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::{ScrollbarMode, ScrollbarStyles, Theme as ScrollbarTheme};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -169,6 +170,8 @@ pub struct Workbench {
     recent_check_request: u64,
     welcome_search: Entity<InputState>,
     _welcome_search_subscription: Subscription,
+    welcome_opening: Option<WelcomeOpening>,
+    welcome_error: Option<String>,
     recent_menu: Option<PathBuf>,
     project: Option<ProjectView>,
     tabs: PreviewTabs,
@@ -227,6 +230,26 @@ pub struct Workbench {
     theme_kind: ThemeKind,
     _appearance_subscription: Subscription,
     _activation_subscription: Subscription,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct WelcomeOpening {
+    name: String,
+    path: String,
+}
+
+impl WelcomeOpening {
+    fn from_path(path: &Path) -> Self {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| display_path(path));
+        Self {
+            name,
+            path: display_path(path),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -778,6 +801,8 @@ impl Workbench {
             recent_check_request: 0,
             welcome_search,
             _welcome_search_subscription: welcome_search_subscription,
+            welcome_opening: None,
+            welcome_error: None,
             recent_menu: None,
             project: None,
             tabs: PreviewTabs::default(),
@@ -939,13 +964,23 @@ impl Workbench {
             Ok(Ok(None)) => {}
             Ok(Err(error)) => {
                 let _ = this.update(cx, |workbench, cx| {
-                    workbench.status = format!("无法打开目录选择器：{error}");
+                    let message = format!("无法打开目录选择器：{error}");
+                    if workbench.mode == WorkbenchMode::Welcome {
+                        workbench.welcome_error = Some(message);
+                    } else {
+                        workbench.status = message;
+                    }
                     cx.notify();
                 });
             }
             Err(error) => {
                 let _ = this.update(cx, |workbench, cx| {
-                    workbench.status = format!("目录选择器已关闭：{error}");
+                    let message = format!("目录选择器已关闭：{error}");
+                    if workbench.mode == WorkbenchMode::Welcome {
+                        workbench.welcome_error = Some(message);
+                    } else {
+                        workbench.status = message;
+                    }
                     cx.notify();
                 });
             }
@@ -1141,7 +1176,13 @@ impl Workbench {
     fn open_recent_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.recent_menu = None;
         self.begin_open_project(path, cx);
-        cx.notify();
+    }
+
+    fn cancel_welcome_open(&mut self, cx: &mut Context<Self>) {
+        if self.welcome_opening.take().is_some() {
+            self.generation += 1;
+            cx.notify();
+        }
     }
 
     /// Loads a project off the UI thread. The launcher hands the result to a new workbench
@@ -1149,8 +1190,14 @@ impl Workbench {
     fn begin_open_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.generation += 1;
         let generation = self.generation;
-        self.status = format!("正在打开 {}…", path.display());
         self.recent_menu = None;
+        if self.mode == WorkbenchMode::Welcome {
+            self.welcome_error = None;
+            self.welcome_opening = Some(WelcomeOpening::from_path(&path));
+        } else {
+            self.status = format!("正在打开 {}…", path.display());
+        }
+        cx.notify();
         let global_rules = self.settings.global_rules.clone();
         let picked = path.clone();
         let task = cx.background_executor().spawn(async move {
@@ -1210,7 +1257,13 @@ impl Workbench {
                     }
                     Ok(loaded) => workbench.adopt_project(loaded, cx),
                     Err(error) => {
-                        workbench.status = format!("打开项目失败：{error}");
+                        workbench.welcome_opening = None;
+                        let message = format!("打开项目失败：{error}");
+                        if workbench.mode == WorkbenchMode::Welcome {
+                            workbench.welcome_error = Some(message);
+                        } else {
+                            workbench.status = message;
+                        }
                         cx.notify();
                     }
                 }
@@ -2670,6 +2723,15 @@ impl Workbench {
             self.open_settings(cx);
             return;
         }
+        if event.keystroke.key == "escape" && self.welcome_opening.is_some() {
+            self.cancel_welcome_open(cx);
+            return;
+        }
+        if event.keystroke.key == "escape" && self.welcome_error.is_some() && !self.settings_open {
+            self.welcome_error = None;
+            cx.notify();
+            return;
+        }
         if event.keystroke.key == "escape" && self.git_log.open_filter_menu.is_some() {
             self.git_log.open_filter_menu = None;
             cx.notify();
@@ -4091,11 +4153,6 @@ impl Workbench {
             .collect::<Vec<_>>();
         let has_history = !self.recent.projects.is_empty();
 
-        let opening_status = (self.status.contains("失败")
-            || self.status.contains("无法")
-            || self.status.starts_with("正在打开"))
-        .then(|| self.status.clone());
-
         let mut main = div()
             .flex()
             .flex_col()
@@ -4133,22 +4190,7 @@ impl Workbench {
                             )
                             .child(welcome_disabled_action_button("从 VCS 获取", theme)),
                     ),
-            )
-            .when_some(opening_status, |main, status| {
-                let color = if status.contains("失败") || status.contains("无法") {
-                    theme.error
-                } else {
-                    theme.muted
-                };
-                main.child(
-                    div()
-                        .flex_none()
-                        .pt_2()
-                        .text_size(px(11.5))
-                        .text_color(rgb(color))
-                        .child(status),
-                )
-            });
+            );
 
         if rows.is_empty() {
             let (title, detail) = if has_history {
@@ -7621,17 +7663,218 @@ impl Workbench {
             .child(preview_status)
             .child(div().w(px(52.)).child(""))
     }
+    fn render_welcome_loading_overlay(
+        &self,
+        opening: &WelcomeOpening,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        const TRACK_WIDTH: f32 = 320.;
+        const BAR_WIDTH: f32 = 116.;
+
+        let theme = self.theme();
+        let dark = self.theme_kind == ThemeKind::Dark;
+        let initials = welcome_initials(&opening.name);
+        let tile = recent_tile_color(&opening.name);
+        let track_bg = if dark { 0x3d4047 } else { 0xe6e9f0 };
+
+        div()
+            .id("welcome-loading-overlay")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(black().opacity(if dark { 0.50 } else { 0.32 }))
+            .occlude()
+            .child(
+                div()
+                    .w(px(360.))
+                    .p(px(20.))
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(theme.border_strong))
+                    .bg(rgb(theme.background))
+                    .shadow_lg()
+                    .text_color(rgb(theme.text))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .w(px(34.))
+                                    .h(px(34.))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_md()
+                                    .bg(rgb(tile))
+                                    .text_color(rgb(0xffffff))
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(initials),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .truncate()
+                                            .child(format!("正在打开项目 {}", opening.name)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(theme.muted))
+                                            .truncate()
+                                            .child(opening.path.clone()),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .w(px(TRACK_WIDTH))
+                            .h(px(5.))
+                            .rounded(px(2.5))
+                            .overflow_hidden()
+                            .bg(rgb(track_bg))
+                            .child(
+                                div()
+                                    .id("welcome-opening-progress")
+                                    .absolute()
+                                    .top_0()
+                                    .h_full()
+                                    .w(px(BAR_WIDTH))
+                                    .rounded(px(2.5))
+                                    .bg(rgb(theme.accent))
+                                    .with_animation(
+                                        "welcome-opening-progress-anim",
+                                        Animation::new(Duration::from_millis(1200))
+                                            .repeat()
+                                            .with_easing(ease_in_out),
+                                        |bar, delta| {
+                                            let travel = TRACK_WIDTH + BAR_WIDTH;
+                                            let offset = -BAR_WIDTH + travel * delta;
+                                            bar.left(px(offset))
+                                        },
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w(px(0.))
+                                    .child(Spinner::new().xsmall().color(rgb(theme.accent).into()))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(theme.muted))
+                                            .truncate()
+                                            .child("正在读取项目结构与 Git 状态…"),
+                                    ),
+                            )
+                            .child(
+                                action_button("welcome-opening-cancel", "取消", theme).on_click(
+                                    cx.listener(|this, _, _, cx| this.cancel_welcome_open(cx)),
+                                ),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_welcome_error_toast(&self, message: &str, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme();
+        div()
+            .absolute()
+            .bottom(px(16.))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .px_6()
+            .child(
+                div()
+                    .id("welcome-error-toast")
+                    .max_w(px(560.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(theme.error))
+                    .bg(rgb(theme.background))
+                    .shadow_md()
+                    .text_color(rgb(theme.error))
+                    .child(Icon::new(IconName::TriangleAlert).small())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(11.5))
+                            .child(message.to_owned()),
+                    )
+                    .child(
+                        div()
+                            .id("welcome-error-dismiss")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(20.))
+                            .h(px(20.))
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_color(rgb(theme.muted))
+                            .hover(move |btn| btn.bg(rgb(theme.hover)))
+                            .child(Icon::new(IconName::X).xsmall())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.welcome_error = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.mode == WorkbenchMode::Welcome {
             return div()
+                .relative()
                 .flex()
                 .flex_col()
                 .size_full()
                 .on_key_down(cx.listener(|this, event, _, cx| this.handle_key_down(event, cx)))
                 .child(self.render_welcome(cx))
+                .when_some(self.welcome_error.as_deref(), |root, error| {
+                    root.child(self.render_welcome_error_toast(error, cx))
+                })
+                .when_some(self.welcome_opening.as_ref(), |root, opening| {
+                    root.child(self.render_welcome_loading_overlay(opening, cx))
+                })
                 .when(self.settings_open, |root| {
                     root.child(self.render_settings(window, cx))
                 })
@@ -9384,7 +9627,8 @@ fn menu_placeholder(label: &'static str, theme: WorkbenchTheme) -> Div {
 
 #[cfg(test)]
 mod welcome_tests {
-    use super::{recent_tile_color, welcome_initials};
+    use super::{WelcomeOpening, recent_tile_color, welcome_initials};
+    use std::path::Path;
 
     #[test]
     fn project_badges_use_word_initials_or_the_first_two_characters() {
@@ -9402,5 +9646,12 @@ mod welcome_tests {
             recent_tile_color("chain-kit")
         );
         assert_ne!(recent_tile_color("chain-kit"), recent_tile_color("zed"));
+    }
+
+    #[test]
+    fn welcome_opening_extracts_project_name_and_path() {
+        let opening = WelcomeOpening::from_path(Path::new("/tmp/simple-tomcat"));
+        assert_eq!(opening.name, "simple-tomcat");
+        assert!(opening.path.ends_with("simple-tomcat"));
     }
 }
