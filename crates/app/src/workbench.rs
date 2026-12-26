@@ -96,7 +96,18 @@ fn window_options(cx: &mut App, width: f32, height: f32) -> WindowOptions {
             ..options
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        WindowOptions {
+            titlebar: Some(TitlebarOptions {
+                title: Some("X IDEA".into()),
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(14.), px(14.))),
+            }),
+            ..options
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         options
     }
@@ -2925,6 +2936,30 @@ impl Workbench {
             .and_then(|project| project.branch.clone())
             .unwrap_or_else(|| "无分支".to_owned());
 
+        let project_prefix = if self.project.is_some() {
+            let initials = welcome_initials(&project_name);
+            let tile = recent_tile_color(&project_name);
+            div()
+                .w(px(20.))
+                .h(px(20.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .bg(rgb(tile))
+                .text_color(rgb(0xffffff))
+                .text_size(px(10.))
+                .font_weight(FontWeight::BOLD)
+                .child(initials)
+                .into_any_element()
+        } else {
+            Icon::new(IconName::FolderOpen)
+                .small()
+                .text_color(rgb(theme.muted))
+                .into_any_element()
+        };
+
         let project_pill = div()
             .id("project-selector")
             .flex()
@@ -2936,13 +2971,19 @@ impl Workbench {
             .rounded_sm()
             .hover(move |pill| pill.bg(rgb(theme.hover)))
             .cursor_pointer()
-            .child(IconName::FolderOpen)
+            .child(project_prefix)
             .child(
                 div()
                     .flex_none()
                     .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
                     .whitespace_nowrap()
                     .child(project_name),
+            )
+            .child(
+                Icon::new(IconName::ChevronDown)
+                    .xsmall()
+                    .text_color(rgb(theme.muted)),
             )
             .on_click(cx.listener(|this, _, _, cx| this.open_project(cx)));
 
@@ -2985,6 +3026,7 @@ impl Workbench {
             .gap_1()
             .h(px(40.))
             .px_1()
+            .when(cfg!(target_os = "macos"), |header| header.pl(px(78.)))
             .bg(rgb(theme.background))
             .border_b_1()
             .border_color(rgb(theme.border))
@@ -3906,8 +3948,9 @@ impl Workbench {
                         div()
                             .absolute()
                             .inset_0()
-                            // 3 个窗口按钮 × 46px：让拖动命中区不盖住右上角的三键
-                            .right(px(138.))
+                            // Windows 右上角 3 个窗口按钮 × 46px，macOS 左上角红黄绿灯安全区
+                            .when(cfg!(target_os = "windows"), |drag| drag.right(px(138.)))
+                            .when(cfg!(target_os = "macos"), |drag| drag.left(px(78.)))
                             .child(titlebar_drag_region()),
                     )
                     .child(
@@ -7860,7 +7903,7 @@ impl Workbench {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn titlebar_drag_region() -> AnyElement {
     div()
         .flex_1()
@@ -7869,7 +7912,7 @@ fn titlebar_drag_region() -> AnyElement {
         .into_any_element()
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn titlebar_drag_region() -> AnyElement {
     div().flex_1().into_any_element()
 }
