@@ -12,8 +12,8 @@ mod settings;
 mod watcher;
 
 pub use filter::{
-    DEFAULT_HIDDEN_DIRECTORIES, FilterDecision, FilterEngine, FilterRule, FilterRuleError,
-    FilterSource, RuleAction, RulePattern, Visibility,
+    DEFAULT_HIDDEN_DIRECTORIES, DEFAULT_HIDDEN_FILES, FilterDecision, FilterEngine, FilterRule,
+    FilterRuleError, FilterSource, RuleAction, RulePattern, Visibility,
 };
 pub use path::{NormalizedPath, PathError};
 pub use preview::{

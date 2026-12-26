@@ -645,3 +645,46 @@ fn canonicalized_selection_matches_the_project_root() {
 
     assert_eq!(relative, std::path::Path::new("sub"));
 }
+
+#[test]
+fn ds_store_is_hidden_everywhere_even_with_explicit_show_rules() {
+    let temp = tempdir().unwrap();
+    fs::write(temp.path().join(".DS_Store"), "finder").unwrap();
+    fs::create_dir(temp.path().join("src")).unwrap();
+    fs::write(temp.path().join("src/.DS_Store"), "finder").unwrap();
+    fs::write(temp.path().join("src/Main.java"), "class Main {}").unwrap();
+    fs::create_dir(temp.path().join("target")).unwrap();
+    fs::write(temp.path().join("target/.DS_Store"), "finder").unwrap();
+    fs::write(temp.path().join("target/app.jar"), "jar").unwrap();
+
+    let project = Project::with_rules(
+        temp.path(),
+        vec![
+            FilterRule::new(".DS_Store", RuleAction::Show).unwrap(),
+            FilterRule::new("**/.DS_Store", RuleAction::Show).unwrap(),
+            FilterRule::new("target", RuleAction::Show).unwrap(),
+        ],
+        Vec::new(),
+    )
+    .unwrap();
+
+    let root_names = names(project.read_root_children().unwrap());
+    assert!(
+        !root_names.contains(&".DS_Store".to_owned()),
+        "{root_names:?}"
+    );
+
+    let src_names = names(
+        project
+            .read_children(&project.root().as_path().join("src"))
+            .unwrap(),
+    );
+    assert_eq!(src_names, ["Main.java"]);
+
+    let target_names = names(
+        project
+            .read_children(&project.root().as_path().join("target"))
+            .unwrap(),
+    );
+    assert_eq!(target_names, ["app.jar"]);
+}

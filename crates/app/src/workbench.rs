@@ -1108,7 +1108,8 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         match result {
-            Ok(snapshot) => {
+            Ok(mut snapshot) => {
+                filter_visible_git_entries(&mut snapshot.entries);
                 let previous_entries = match &self.git_panel.status {
                     GitStatusView::Ready(previous) => Some(previous.entries.clone()),
                     _ => None,
@@ -2798,7 +2799,7 @@ impl Workbench {
                 theme,
             ))
             .child(read_only_row(
-                "保护目录：.git/ 与 .x-idea/ 始终隐藏，显示规则也不能解除保护",
+                "保护项：.git/、.x-idea/ 与 .DS_Store 始终隐藏，显示规则也不能解除保护",
                 theme,
             ))
             .child(read_only_row(
@@ -5620,6 +5621,16 @@ fn git_selection_for(entry: &x_idea_git::StatusEntry) -> GitSelection {
     }
 }
 
+fn is_hidden_system_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| x_idea_workspace::DEFAULT_HIDDEN_FILES.contains(&name))
+}
+
+fn filter_visible_git_entries(entries: &mut Vec<x_idea_git::StatusEntry>) {
+    entries.retain(|entry| !is_hidden_system_file(&entry.path));
+}
+
 fn git_relative_label(path: &Path) -> String {
     path.to_string_lossy()
         .replace('\\', "/")
@@ -6185,9 +6196,9 @@ fn branch_label(result: Result<x_idea_git::Head, x_idea_git::Error>) -> Option<S
 mod git_panel_tests {
     use super::{
         GitDiffMode, GitDiffView, GitPanelState, GitSelection, SideBySideRow,
-        build_side_by_side_rows, count_diff_changes, file_breadcrumb, git_diff_base_label,
-        git_group_label, git_group_order, git_selection_for, git_side_by_side_headers,
-        same_git_metadata, step_diff_index,
+        build_side_by_side_rows, count_diff_changes, file_breadcrumb, filter_visible_git_entries,
+        git_diff_base_label, git_group_label, git_group_order, git_selection_for,
+        git_side_by_side_headers, same_git_metadata, step_diff_index,
     };
     use std::path::{Path, PathBuf};
 
@@ -6397,6 +6408,30 @@ mod git_panel_tests {
         assert!(left.contains("6675539f7c75d793"));
         assert!(left.contains("old.rs"));
         assert!(right.contains("new.rs"));
+    }
+
+    #[test]
+    fn hidden_system_files_are_excluded_from_local_changes_view() {
+        let mut entries = vec![
+            entry(
+                ".DS_Store",
+                x_idea_git::StatusGroup::Untracked,
+                x_idea_git::ChangeKind::Added,
+            ),
+            entry(
+                "defaults/.DS_Store",
+                x_idea_git::StatusGroup::Untracked,
+                x_idea_git::ChangeKind::Added,
+            ),
+            entry(
+                "src/Main.java",
+                x_idea_git::StatusGroup::Worktree,
+                x_idea_git::ChangeKind::Modified,
+            ),
+        ];
+        filter_visible_git_entries(&mut entries);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, PathBuf::from("src/Main.java"));
     }
 }
 

@@ -2,3 +2,4 @@
 **/*.rs.bk
 *.pdb
 /dist/
+.DS_Store

@@ -17,6 +17,9 @@ pub const DEFAULT_HIDDEN_DIRECTORIES: &[&str] = &[
 /// Directories that stay hidden no matter which visibility rule matches them.
 const PROTECTED_DIRECTORIES: &[&str] = &[".git", ".x-idea"];
 
+/// System noise files that stay hidden everywhere regardless of visibility rules.
+pub const DEFAULT_HIDDEN_FILES: &[&str] = &[".DS_Store"];
+
 /// A validated, normalized project-relative visibility pattern.
 ///
 /// Patterns are root anchored, use `/` as the only separator and are matched
@@ -276,7 +279,7 @@ impl FilterEngine {
                 source: FilterSource::None,
             };
         }
-        if is_protected(&parts) {
+        if is_protected(&parts, is_dir) {
             return FilterDecision {
                 visibility: Visibility::Hidden,
                 source: FilterSource::BuiltIn,
@@ -330,7 +333,7 @@ impl FilterEngine {
     /// opened. Only literal ancestor prefixes count; `**` never triggers a discovery scan.
     pub fn exposes_descendant(&self, relative: &Path) -> bool {
         let parts = path_parts(relative);
-        if parts.is_empty() || is_protected(&parts) {
+        if parts.is_empty() || is_protected(&parts, true) {
             return false;
         }
         self.exposes_with(&self.global_rules, RuleScope::Global, &parts)
@@ -396,10 +399,15 @@ fn path_parts(relative: &Path) -> Vec<String> {
         .collect()
 }
 
-fn is_protected(parts: &[String]) -> bool {
-    parts
-        .iter()
-        .any(|part| PROTECTED_DIRECTORIES.contains(&part.as_str()))
+fn is_protected(parts: &[String], is_dir: bool) -> bool {
+    parts.iter().enumerate().any(|(index, part)| {
+        let part_is_directory = index + 1 < parts.len() || is_dir;
+        if part_is_directory {
+            PROTECTED_DIRECTORIES.contains(&part.as_str())
+        } else {
+            DEFAULT_HIDDEN_FILES.contains(&part.as_str())
+        }
+    })
 }
 
 fn is_built_in_hidden(parts: &[String], is_dir: bool) -> bool {
