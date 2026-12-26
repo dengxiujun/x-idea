@@ -105,6 +105,8 @@ fn window_options(cx: &mut App, width: f32, height: f32) -> WindowOptions {
                 appears_transparent: true,
                 traffic_light_position: Some(point(px(14.), px(14.))),
             }),
+            // 应用自主接管 40px 顶栏拖动与双击缩放，避免 AppKit 仅识别顶部 28px 且消除单击延迟
+            app_owns_titlebar_drag: true,
             ..options
         }
     }
@@ -176,7 +178,11 @@ pub struct Workbench {
     project: Option<ProjectView>,
     tabs: PreviewTabs,
     preview: PreviewView,
+    project_visible: bool,
     bottom_tool: Option<BottomTool>,
+    workspace_zoom: WorkspaceZoom,
+    #[cfg(target_os = "macos")]
+    titlebar_dragging: bool,
     menu_open: bool,
     #[cfg(target_os = "windows")]
     open_menu: Option<MainMenu>,
@@ -230,6 +236,93 @@ pub struct Workbench {
     theme_kind: ThemeKind,
     _appearance_subscription: Subscription,
     _activation_subscription: Subscription,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum WorkspaceZoom {
+    #[default]
+    Normal,
+    /// Double-clicked Editor Tab / Tab bar: hides Project & bottom tool window (IDEA Hide All Tool Windows).
+    EditorMaximized {
+        saved_project_visible: bool,
+        saved_bottom_tool: Option<BottomTool>,
+    },
+    /// Double-clicked Bottom Tool Window header: bottom tool fills workbench height (IDEA Maximize Tool Window).
+    BottomMaximized,
+}
+
+impl WorkspaceZoom {
+    fn toggle_editor_maximize(
+        &mut self,
+        project_visible: &mut bool,
+        bottom_tool: &mut Option<BottomTool>,
+    ) {
+        match *self {
+            Self::EditorMaximized {
+                saved_project_visible,
+                saved_bottom_tool,
+            } => {
+                *project_visible = saved_project_visible;
+                *bottom_tool = saved_bottom_tool;
+                *self = Self::Normal;
+            }
+            Self::Normal | Self::BottomMaximized => {
+                if *project_visible || bottom_tool.is_some() {
+                    *self = Self::EditorMaximized {
+                        saved_project_visible: *project_visible,
+                        saved_bottom_tool: *bottom_tool,
+                    };
+                    *project_visible = false;
+                    *bottom_tool = None;
+                } else {
+                    *project_visible = true;
+                    *self = Self::Normal;
+                }
+            }
+        }
+    }
+
+    fn toggle_bottom_maximize(&mut self, bottom_tool: Option<BottomTool>) {
+        if bottom_tool.is_none() {
+            return;
+        }
+        *self = match *self {
+            Self::BottomMaximized => Self::Normal,
+            Self::Normal | Self::EditorMaximized { .. } => Self::BottomMaximized,
+        };
+    }
+
+    fn toggle_project_panel(&mut self, project_visible: &mut bool) {
+        match *self {
+            Self::BottomMaximized | Self::EditorMaximized { .. } => {
+                *self = Self::Normal;
+                *project_visible = true;
+            }
+            Self::Normal => {
+                *project_visible = !*project_visible;
+            }
+        }
+    }
+
+    fn toggle_bottom_tool(&mut self, bottom_tool: &mut Option<BottomTool>, tool: BottomTool) {
+        if *bottom_tool == Some(tool) {
+            *bottom_tool = None;
+            if *self == Self::BottomMaximized {
+                *self = Self::Normal;
+            }
+        } else {
+            *bottom_tool = Some(tool);
+            if matches!(*self, Self::EditorMaximized { .. }) {
+                *self = Self::Normal;
+            }
+        }
+    }
+
+    fn on_bottom_tool_closed(&mut self) {
+        if *self == Self::BottomMaximized {
+            *self = Self::Normal;
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -807,7 +900,11 @@ impl Workbench {
             project: None,
             tabs: PreviewTabs::default(),
             preview: PreviewView::Empty,
+            project_visible: true,
             bottom_tool: None,
+            workspace_zoom: WorkspaceZoom::Normal,
+            #[cfg(target_os = "macos")]
+            titlebar_dragging: false,
             menu_open: false,
             #[cfg(target_os = "windows")]
             open_menu: None,
@@ -999,7 +1096,9 @@ impl Workbench {
         self.menu_open = false;
         self.tabs.clear();
         self.preview = PreviewView::Empty;
+        self.project_visible = true;
         self.bottom_tool = None;
+        self.workspace_zoom = WorkspaceZoom::Normal;
         self.project = None;
         self.project_settings_store = None;
         self.project_settings = ProjectSettings::default();
@@ -1572,8 +1671,26 @@ impl Workbench {
 
     fn close_bottom_tool(&mut self, cx: &mut Context<Self>) {
         if self.bottom_tool.take().is_some() {
+            self.workspace_zoom.on_bottom_tool_closed();
             cx.notify();
         }
+    }
+
+    fn toggle_editor_maximize(&mut self, cx: &mut Context<Self>) {
+        self.workspace_zoom
+            .toggle_editor_maximize(&mut self.project_visible, &mut self.bottom_tool);
+        cx.notify();
+    }
+
+    fn toggle_bottom_maximize(&mut self, cx: &mut Context<Self>) {
+        self.workspace_zoom.toggle_bottom_maximize(self.bottom_tool);
+        cx.notify();
+    }
+
+    fn toggle_project_panel(&mut self, cx: &mut Context<Self>) {
+        self.workspace_zoom
+            .toggle_project_panel(&mut self.project_visible);
+        cx.notify();
     }
 
     fn sync_diff_window_theme(&mut self, cx: &mut Context<Self>) {
@@ -1960,6 +2077,9 @@ impl Workbench {
         } else {
             self.repo_diff_tab = Some(initial_state);
             self.repo_diff_tab_active = true;
+            if self.workspace_zoom == WorkspaceZoom::BottomMaximized {
+                self.workspace_zoom = WorkspaceZoom::Normal;
+            }
         }
         cx.notify();
 
@@ -2514,7 +2634,8 @@ impl Workbench {
     }
 
     fn toggle_bottom_tool(&mut self, tool: BottomTool, cx: &mut Context<Self>) {
-        self.bottom_tool = (self.bottom_tool != Some(tool)).then_some(tool);
+        self.workspace_zoom
+            .toggle_bottom_tool(&mut self.bottom_tool, tool);
         if self.bottom_tool == Some(BottomTool::Git) {
             match self.git_panel.active_tab {
                 GitPanelTab::LocalChanges => self.request_git_status(true, cx),
@@ -2716,6 +2837,15 @@ impl Workbench {
     }
 
     fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if self.mode == WorkbenchMode::Workbench
+            && event.keystroke.key.eq_ignore_ascii_case("f12")
+            && event.keystroke.modifiers.shift
+            && (event.keystroke.modifiers.platform || event.keystroke.modifiers.control)
+            && !self.settings_open
+        {
+            self.toggle_editor_maximize(cx);
+            return;
+        }
         if event.keystroke.key.eq_ignore_ascii_case("s")
             && event.keystroke.modifiers.control
             && event.keystroke.modifiers.alt
@@ -3101,7 +3231,7 @@ impl Workbench {
             })
             .child(project_pill)
             .child(branch_pill)
-            .child(titlebar_drag_region())
+            .child(self.render_titlebar_drag_region("workbench-titlebar-drag", cx))
             .child(run_configuration)
             .child(disabled_icon_button(IconName::Play, theme))
             .child(disabled_icon_button(IconName::Bug, theme))
@@ -3131,7 +3261,7 @@ impl Workbench {
                     .border_color(rgb(theme.border))
                     .text_color(rgb(theme.text))
                     .child(self.render_menu_items(cx))
-                    .child(titlebar_drag_region())
+                    .child(self.render_titlebar_drag_region("windows-menu-titlebar-drag", cx))
                     .child(window_buttons(theme))
             } else {
                 normal_header
@@ -4008,18 +4138,19 @@ impl Workbench {
                     .border_color(rgb(theme.border))
                     .child(
                         div()
-                            .absolute()
-                            .inset_0()
-                            // Windows 右上角 3 个窗口按钮 × 46px，macOS 左上角红黄绿灯安全区
-                            .when(cfg!(target_os = "windows"), |drag| drag.right(px(138.)))
-                            .when(cfg!(target_os = "macos"), |drag| drag.left(px(78.)))
-                            .child(titlebar_drag_region()),
-                    )
-                    .child(
-                        div()
                             .text_size(px(12.5))
                             .text_color(rgb(theme.muted))
                             .child("Welcome to X IDEA"),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            // Windows 右上角 3 个窗口按钮 × 46px，macOS 左上角红黄绿灯安全区
+                            .when(cfg!(target_os = "windows"), |drag| drag.right(px(138.)))
+                            .when(cfg!(target_os = "macos"), |drag| drag.left(px(78.)))
+                            .child(self.render_titlebar_drag_region("welcome-titlebar-drag", cx)),
                     )
                     .child(
                         div()
@@ -4735,9 +4866,14 @@ impl Workbench {
                                     .cursor_pointer()
                                     .child(file_icon_badge(icon, false, theme))
                                     .child(tab.title)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.activate_tab(index, cx)
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, event: &ClickEvent, _, cx| {
+                                            this.activate_tab(index, cx);
+                                            if event.click_count() == 2 {
+                                                this.toggle_editor_maximize(cx);
+                                            }
+                                        },
+                                    )),
                             )
                             .child(
                                 div()
@@ -4788,10 +4924,16 @@ impl Workbench {
                                             ),
                                         )
                                         .child(diff_tab_title)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.repo_diff_tab_active = true;
-                                            cx.notify();
-                                        })),
+                                        .on_click(cx.listener(
+                                            |this, event: &ClickEvent, _, cx| {
+                                                this.repo_diff_tab_active = true;
+                                                if event.click_count() == 2 {
+                                                    this.toggle_editor_maximize(cx);
+                                                } else {
+                                                    cx.notify();
+                                                }
+                                            },
+                                        )),
                                 )
                                 .child(
                                     div()
@@ -4812,7 +4954,19 @@ impl Workbench {
                                         })),
                                 ),
                         )
-                    }),
+                    })
+                    .child(
+                        div()
+                            .id("editor-tabs-blank")
+                            .flex_1()
+                            .h_full()
+                            .min_w(px(24.))
+                            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                                if event.click_count() == 2 {
+                                    this.toggle_editor_maximize(cx);
+                                }
+                            })),
+                    ),
             )
             .child(body_content)
     }
@@ -5020,15 +5174,31 @@ impl Workbench {
             .border_color(rgb(theme.border))
             .child(
                 div()
+                    .id("bottom-tool-header-title")
                     .flex()
                     .items_center()
                     .h_full()
                     .px_3()
                     .text_size(px(12.5))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(label),
+                    .child(label)
+                    .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                        if event.click_count() == 2 {
+                            this.toggle_bottom_maximize(cx);
+                        }
+                    })),
             )
-            .child(div().flex_1())
+            .child(
+                div()
+                    .id("bottom-tool-header-zoom")
+                    .flex_1()
+                    .h_full()
+                    .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                        if event.click_count() == 2 {
+                            this.toggle_bottom_maximize(cx);
+                        }
+                    })),
+            )
             .child(
                 div()
                     .flex()
@@ -5075,13 +5245,19 @@ impl Workbench {
             .border_color(rgb(theme.border))
             .child(
                 div()
+                    .id("git-header-title")
                     .flex()
                     .items_center()
                     .h_full()
                     .px_3()
                     .text_size(px(12.5))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Git"),
+                    .child("Git")
+                    .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                        if event.click_count() == 2 {
+                            this.toggle_bottom_maximize(cx);
+                        }
+                    })),
             )
             .child(
                 div()
@@ -5125,7 +5301,17 @@ impl Workbench {
                         cx.listener(|this, _, _, cx| this.switch_git_tab(GitPanelTab::Log, cx)),
                     ),
             )
-            .child(div().flex_1())
+            .child(
+                div()
+                    .id("git-header-zoom")
+                    .flex_1()
+                    .h_full()
+                    .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                        if event.click_count() == 2 {
+                            this.toggle_bottom_maximize(cx);
+                        }
+                    })),
+            )
             .child(
                 div()
                     .flex()
@@ -8018,79 +8204,166 @@ impl Workbench {
         });
     }
 
+    fn render_titlebar_drag_region(&self, id: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        #[cfg(target_os = "windows")]
+        {
+            let _ = (id, cx);
+            div()
+                .flex_1()
+                .h_full()
+                .window_control_area(WindowControlArea::Drag)
+                .into_any_element()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            div()
+                .id(id)
+                .flex_1()
+                .h_full()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, _, _| {
+                        this.titlebar_dragging = event.click_count == 1;
+                    }),
+                )
+                .on_mouse_down_out(cx.listener(|this, _, _, _| {
+                    this.titlebar_dragging = false;
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, _| {
+                        this.titlebar_dragging = false;
+                    }),
+                )
+                .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        this.titlebar_dragging = false;
+                        return;
+                    }
+                    if this.titlebar_dragging {
+                        this.titlebar_dragging = false;
+                        cx.stop_active_drag(window);
+                        window.start_window_move();
+                    }
+                }))
+                .on_click(|event, window, _| {
+                    if event.click_count() == 2 {
+                        window.titlebar_double_click();
+                    }
+                })
+                .into_any_element()
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let _ = cx;
+            div()
+                .id(id)
+                .flex_1()
+                .h_full()
+                .on_click(|event, window, _| {
+                    if event.click_count() == 2 {
+                        window.zoom_window();
+                    }
+                })
+                .into_any_element()
+        }
+    }
+
     fn render_workbench(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme();
         let project_width = clamp_project_width(self.settings.ui.project_width);
         let bottom_height = clamp_bottom_height(self.settings.ui.bottom_height);
+        let project_visible = self.project_visible;
         let bottom_visible = self.bottom_tool.is_some();
+        let bottom_maximized =
+            bottom_visible && self.workspace_zoom == WorkspaceZoom::BottomMaximized;
         let workbench = cx.entity();
-        let horizontal = gpui_kit::base::h_resizable("workbench-horizontal")
-            .on_resize({
-                let workbench = workbench.clone();
-                move |state, _, cx| {
-                    let Some(width) = state.read(cx).sizes().first().copied() else {
-                        return;
-                    };
-                    let width = clamp_project_width(u32::from(width) as u16);
-                    workbench.update(cx, |workbench, cx| {
-                        if workbench.settings.ui.project_width != width {
-                            workbench.settings.ui.project_width = width;
-                            workbench.persist_sizes(cx);
+        let center_content: AnyElement = if bottom_maximized {
+            self.render_bottom_content(cx)
+        } else {
+            let horizontal = gpui_kit::base::h_resizable("workbench-horizontal")
+                .on_resize({
+                    let workbench = workbench.clone();
+                    move |state, _, cx| {
+                        if !project_visible {
+                            return;
                         }
-                    });
-                }
-            })
-            .child(
-                gpui_kit::base::resizable_panel()
-                    .size(px(project_width as f32))
-                    .size_range(px(PROJECT_WIDTH_MIN as f32)..px(PROJECT_WIDTH_MAX as f32))
-                    .fixed()
-                    .flex_none()
-                    .child(self.render_project_panel(cx)),
-            )
-            .child(gpui_kit::base::resizable_panel().child(self.render_editor(cx)));
-        let vertical = gpui_kit::base::v_resizable("workbench-vertical")
-            .on_resize({
-                let workbench = workbench.clone();
-                move |state, _, cx| {
-                    if !bottom_visible {
-                        return;
+                        let Some(width) = state.read(cx).sizes().first().copied() else {
+                            return;
+                        };
+                        let width = clamp_project_width(u32::from(width) as u16);
+                        workbench.update(cx, |workbench, cx| {
+                            if workbench.project_visible
+                                && workbench.settings.ui.project_width != width
+                            {
+                                workbench.settings.ui.project_width = width;
+                                workbench.persist_sizes(cx);
+                            }
+                        });
                     }
-                    let Some(height) = state.read(cx).sizes().get(1).copied() else {
-                        return;
-                    };
-                    let height = clamp_bottom_height(u32::from(height) as u16);
-                    workbench.update(cx, |workbench, cx| {
-                        if workbench.settings.ui.bottom_height != height {
-                            workbench.settings.ui.bottom_height = height;
-                            workbench.persist_sizes(cx);
+                })
+                .child(
+                    gpui_kit::base::resizable_panel()
+                        .visible(project_visible)
+                        .size(px(project_width as f32))
+                        .size_range(px(PROJECT_WIDTH_MIN as f32)..px(PROJECT_WIDTH_MAX as f32))
+                        .fixed()
+                        .flex_none()
+                        .child(self.render_project_panel(cx)),
+                )
+                .child(gpui_kit::base::resizable_panel().child(self.render_editor(cx)));
+            gpui_kit::base::v_resizable("workbench-vertical")
+                .on_resize({
+                    let workbench = workbench.clone();
+                    move |state, _, cx| {
+                        if !bottom_visible {
+                            return;
                         }
-                    });
-                }
-            })
-            .child(gpui_kit::base::resizable_panel().child(horizontal))
-            .child(
-                gpui_kit::base::resizable_panel()
-                    .visible(bottom_visible)
-                    .size(px(bottom_height as f32))
-                    .size_range(px(BOTTOM_HEIGHT_MIN as f32)..px(BOTTOM_HEIGHT_MAX as f32))
-                    .fixed()
-                    .flex_none()
-                    .child(self.render_bottom_content(cx)),
-            );
+                        let Some(height) = state.read(cx).sizes().get(1).copied() else {
+                            return;
+                        };
+                        let height = clamp_bottom_height(u32::from(height) as u16);
+                        workbench.update(cx, |workbench, cx| {
+                            if workbench.bottom_tool.is_some()
+                                && workbench.workspace_zoom != WorkspaceZoom::BottomMaximized
+                                && workbench.settings.ui.bottom_height != height
+                            {
+                                workbench.settings.ui.bottom_height = height;
+                                workbench.persist_sizes(cx);
+                            }
+                        });
+                    }
+                })
+                .child(gpui_kit::base::resizable_panel().child(horizontal))
+                .child(
+                    gpui_kit::base::resizable_panel()
+                        .visible(bottom_visible)
+                        .size(px(bottom_height as f32))
+                        .size_range(px(BOTTOM_HEIGHT_MIN as f32)..px(BOTTOM_HEIGHT_MAX as f32))
+                        .fixed()
+                        .flex_none()
+                        .child(self.render_bottom_content(cx)),
+                )
+                .into_any_element()
+        };
         let workbench_body = div()
             .flex()
             .flex_1()
             .min_h(px(0.))
             .overflow_hidden()
-            .child(left_tool_stripe(theme, self.bottom_tool, cx))
+            .child(left_tool_stripe(
+                theme,
+                project_visible && !bottom_maximized,
+                self.bottom_tool,
+                cx,
+            ))
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.))
                     .h_full()
                     .overflow_hidden()
-                    .child(vertical),
+                    .child(center_content),
             )
             .child(right_tool_stripe(theme));
 
@@ -8144,20 +8417,6 @@ impl Workbench {
 
         root.into_any_element()
     }
-}
-
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-fn titlebar_drag_region() -> AnyElement {
-    div()
-        .flex_1()
-        .h_full()
-        .window_control_area(WindowControlArea::Drag)
-        .into_any_element()
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn titlebar_drag_region() -> AnyElement {
-    div().flex_1().into_any_element()
 }
 
 #[cfg(target_os = "windows")]
@@ -8340,6 +8599,7 @@ fn left_bottom_tool_button(
 
 fn left_tool_stripe(
     theme: WorkbenchTheme,
+    project_active: bool,
     active_bottom: Option<BottomTool>,
     cx: &mut Context<Workbench>,
 ) -> Div {
@@ -8356,7 +8616,31 @@ fn left_tool_stripe(
         .bg(rgb(theme.background))
         .border_r_1()
         .border_color(rgb(theme.border))
-        .child(stripe_icon(IconName::Folder, true, theme))
+        .child(
+            div()
+                .id("left-tool-project")
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(32.))
+                .h(px(32.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_color(rgb(if project_active {
+                    theme.text
+                } else {
+                    theme.muted
+                }))
+                .hover(move |button| button.bg(rgb(theme.hover)))
+                .when(project_active, |button| {
+                    button
+                        .bg(rgb(theme.hover))
+                        .border_l_2()
+                        .border_color(rgb(theme.accent))
+                })
+                .child(IconName::Folder)
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_project_panel(cx))),
+        )
         .child(stripe_icon(IconName::ListTree, false, theme))
         .child(stripe_icon(IconName::Ellipsis, false, theme))
         .child(div().flex_1())
@@ -9627,7 +9911,7 @@ fn menu_placeholder(label: &'static str, theme: WorkbenchTheme) -> Div {
 
 #[cfg(test)]
 mod welcome_tests {
-    use super::{WelcomeOpening, recent_tile_color, welcome_initials};
+    use super::{BottomTool, WelcomeOpening, WorkspaceZoom, recent_tile_color, welcome_initials};
     use std::path::Path;
 
     #[test]
@@ -9653,5 +9937,45 @@ mod welcome_tests {
         let opening = WelcomeOpening::from_path(Path::new("/tmp/simple-tomcat"));
         assert_eq!(opening.name, "simple-tomcat");
         assert!(opening.path.ends_with("simple-tomcat"));
+    }
+
+    #[test]
+    fn double_click_editor_hides_and_restores_all_tool_windows() {
+        let mut project_visible = true;
+        let mut bottom_tool = Some(BottomTool::Git);
+        let mut zoom = WorkspaceZoom::Normal;
+
+        zoom.toggle_editor_maximize(&mut project_visible, &mut bottom_tool);
+        assert!(!project_visible);
+        assert_eq!(bottom_tool, None);
+        assert!(matches!(zoom, WorkspaceZoom::EditorMaximized { .. }));
+
+        zoom.toggle_editor_maximize(&mut project_visible, &mut bottom_tool);
+        assert!(project_visible);
+        assert_eq!(bottom_tool, Some(BottomTool::Git));
+        assert_eq!(zoom, WorkspaceZoom::Normal);
+    }
+
+    #[test]
+    fn double_click_bottom_tool_maximizes_and_resets_cleanly() {
+        let mut project_visible = true;
+        let mut bottom_tool = Some(BottomTool::Git);
+        let mut zoom = WorkspaceZoom::Normal;
+
+        zoom.toggle_bottom_maximize(bottom_tool);
+        assert_eq!(zoom, WorkspaceZoom::BottomMaximized);
+
+        zoom.toggle_bottom_maximize(bottom_tool);
+        assert_eq!(zoom, WorkspaceZoom::Normal);
+
+        zoom.toggle_bottom_maximize(bottom_tool);
+        zoom.toggle_project_panel(&mut project_visible);
+        assert_eq!(zoom, WorkspaceZoom::Normal);
+        assert!(project_visible);
+
+        zoom.toggle_bottom_maximize(bottom_tool);
+        zoom.toggle_bottom_tool(&mut bottom_tool, BottomTool::Git);
+        assert_eq!(bottom_tool, None);
+        assert_eq!(zoom, WorkspaceZoom::Normal);
     }
 }
