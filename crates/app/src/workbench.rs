@@ -1,4 +1,18 @@
+use crate::diff_window::{
+    DiffWindow, GitDiffMode, RepoDiffContent, RepositoryDiffKey, RepositoryDiffState,
+    count_diff_changes, diff_window_options, render_git_side_by_side_diff, render_git_text_diff,
+    render_repo_diff_body, step_diff_index,
+};
 use crate::file_icons::{FileIconKind, classify_file_icon};
+use crate::git_log::{
+    ChangedFileRow, DisplayRefBadge, LOG_DETAILS_TOP_HEIGHT_DEFAULT, LOG_DETAILS_TOP_HEIGHT_MAX,
+    LOG_DETAILS_TOP_HEIGHT_MIN, LOG_DETAILS_WIDTH_DEFAULT, LOG_DETAILS_WIDTH_MAX,
+    LOG_DETAILS_WIDTH_MIN, LOG_REFS_WIDTH_DEFAULT, LOG_REFS_WIDTH_MAX, LOG_REFS_WIDTH_MIN,
+    build_changed_files_tree, change_kind_color, clamp_log_details_top_height,
+    clamp_log_details_width, clamp_log_refs_width, collect_changed_file_dir_keys,
+    compact_ref_badges, compute_top_stems, format_commit_timestamp, git_change_short_name,
+    is_hidden_log_file, render_commit_graph_row,
+};
 use crate::layout::{
     BOTTOM_HEIGHT_MAX, BOTTOM_HEIGHT_MIN, GIT_CHANGES_WIDTH_DEFAULT, GIT_CHANGES_WIDTH_MAX,
     GIT_CHANGES_WIDTH_MIN, PROJECT_WIDTH_MAX, PROJECT_WIDTH_MIN, SETTINGS_DIALOG_DEFAULT_HEIGHT,
@@ -158,6 +172,20 @@ pub struct Workbench {
     watch_task: Option<Task<()>>,
     branch_refresh_task: Option<Task<()>>,
     git_panel: GitPanelState,
+    git_log: GitLogState,
+    log_ref_search: Entity<InputState>,
+    _log_ref_search_subscription: Subscription,
+    log_text_search: Entity<InputState>,
+    _log_text_search_subscription: Subscription,
+    log_author_input: Entity<InputState>,
+    _log_author_input_subscription: Subscription,
+    log_path_input: Entity<InputState>,
+    _log_path_input_subscription: Subscription,
+    repo_diff_tab: Option<RepositoryDiffState>,
+    repo_diff_tab_active: bool,
+    repo_diff_request: u64,
+    diff_in_separate_window: bool,
+    diff_window: Option<(AnyWindowHandle, Entity<DiffWindow>)>,
     theme_kind: ThemeKind,
     _appearance_subscription: Subscription,
     _activation_subscription: Subscription,
@@ -223,30 +251,155 @@ enum GitDiffView {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-enum GitDiffMode {
+enum GitPanelTab {
     #[default]
-    SideBySide,
-    Unified,
+    LocalChanges,
+    Log,
 }
 
-impl GitDiffMode {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::SideBySide => "Side-by-side viewer",
-            Self::Unified => "Unified viewer",
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LogFilterMenu {
+    Branch,
+    User,
+    Date,
+    Paths,
+}
+
+enum GitLogRefsView {
+    Idle,
+    Loading,
+    Ready(x_idea_git::LogRefsSnapshot),
+    NotRepository,
+    Error(String),
+}
+
+enum GitLogCommitsView {
+    Idle,
+    Loading,
+    Ready,
+    NotRepository,
+    Error(String),
+}
+
+enum GitCommitDetailsView {
+    Empty,
+    Loading,
+    Ready(Box<x_idea_git::CommitDetails>),
+    Error(String),
+}
+
+enum GitCommitBranchesView {
+    Idle,
+    Loading,
+    Ready(Vec<String>),
+    Error(String),
+}
+
+struct GitLogState {
+    epoch: u64,
+    refs_request: u64,
+    refs: GitLogRefsView,
+    commits_request: u64,
+    commits_in_flight: bool,
+    commits_view: GitLogCommitsView,
+    commits: Vec<x_idea_git::CommitSummary>,
+    graph_rows: Vec<x_idea_git::GraphRow>,
+    top_stems: Vec<bool>,
+    has_more: bool,
+    next_cursor: Option<x_idea_git::LogCursor>,
+    is_shallow: bool,
+    scope: x_idea_git::LogRefScope,
+    regex: bool,
+    case_sensitive: bool,
+    date: x_idea_git::LogDateFilter,
+    open_filter_menu: Option<LogFilterMenu>,
+    selected_oid: Option<String>,
+    selected_changed_path: Option<PathBuf>,
+    details_request: u64,
+    details: GitCommitDetailsView,
+    branches_request: u64,
+    branches: GitCommitBranchesView,
+    expand_branches: bool,
+    show_branches_pane: bool,
+    show_details_pane: bool,
+    group_changed_files_by_dir: bool,
+    collapsed_ref_groups: [bool; 3],
+    collapsed_changed_dirs: BTreeSet<String>,
+    refs_width: u16,
+    details_width: u16,
+    details_top_height: u16,
+    scroll_handle: UniformListScrollHandle,
+}
+
+impl Default for GitLogState {
+    fn default() -> Self {
+        Self {
+            epoch: 1,
+            refs_request: 0,
+            refs: GitLogRefsView::Idle,
+            commits_request: 0,
+            commits_in_flight: false,
+            commits_view: GitLogCommitsView::Idle,
+            commits: Vec::new(),
+            graph_rows: Vec::new(),
+            top_stems: Vec::new(),
+            has_more: false,
+            next_cursor: None,
+            is_shallow: false,
+            scope: x_idea_git::LogRefScope::All,
+            regex: false,
+            case_sensitive: false,
+            date: x_idea_git::LogDateFilter::All,
+            open_filter_menu: None,
+            selected_oid: None,
+            selected_changed_path: None,
+            details_request: 0,
+            details: GitCommitDetailsView::Empty,
+            branches_request: 0,
+            branches: GitCommitBranchesView::Idle,
+            expand_branches: false,
+            show_branches_pane: true,
+            show_details_pane: true,
+            group_changed_files_by_dir: true,
+            collapsed_ref_groups: [false; 3],
+            collapsed_changed_dirs: BTreeSet::new(),
+            refs_width: LOG_REFS_WIDTH_DEFAULT,
+            details_width: LOG_DETAILS_WIDTH_DEFAULT,
+            details_top_height: LOG_DETAILS_TOP_HEIGHT_DEFAULT,
+            scroll_handle: UniformListScrollHandle::new(),
         }
     }
+}
 
-    const fn toggled(self) -> Self {
-        match self {
-            Self::SideBySide => Self::Unified,
-            Self::Unified => Self::SideBySide,
-        }
+impl GitLogState {
+    fn reset(&mut self) {
+        let epoch = self.epoch.wrapping_add(1);
+        *self = Self {
+            epoch,
+            ..Self::default()
+        };
+    }
+
+    fn clear_commit_selection(&mut self) {
+        self.selected_oid = None;
+        self.selected_changed_path = None;
+        self.details_request = self.details_request.wrapping_add(1);
+        self.details = GitCommitDetailsView::Empty;
+        self.branches_request = self.branches_request.wrapping_add(1);
+        self.branches = GitCommitBranchesView::Idle;
+        self.expand_branches = false;
+        self.collapsed_changed_dirs.clear();
+    }
+
+    fn rebuild_graph(&mut self) {
+        self.graph_rows = x_idea_git::compute_commit_graph(&self.commits);
+        self.top_stems = compute_top_stems(&self.graph_rows);
     }
 }
 
 struct GitPanelState {
     epoch: u64,
+    active_tab: GitPanelTab,
     status_request: u64,
     status_in_flight: bool,
     status: GitStatusView,
@@ -260,13 +413,13 @@ struct GitPanelState {
     show_diff_preview: bool,
     diff_mode: GitDiffMode,
     active_diff_index: usize,
-    log_hint_visible: bool,
 }
 
 impl Default for GitPanelState {
     fn default() -> Self {
         Self {
             epoch: 1,
+            active_tab: GitPanelTab::LocalChanges,
             status_request: 0,
             status_in_flight: false,
             status: GitStatusView::Idle,
@@ -280,7 +433,6 @@ impl Default for GitPanelState {
             show_diff_preview: true,
             diff_mode: GitDiffMode::SideBySide,
             active_diff_index: 0,
-            log_hint_visible: false,
         }
     }
 }
@@ -482,6 +634,44 @@ impl Workbench {
                     cx.notify();
                 }
             });
+        let log_ref_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索分支或引用"));
+        let log_ref_search_subscription =
+            cx.subscribe(&log_ref_search, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
+        let log_text_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索提交说明或哈希"));
+        let log_text_search_subscription =
+            cx.subscribe(&log_text_search, |workbench, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    workbench.request_git_log_page(false, cx);
+                } else if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
+        let log_author_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入作者名或邮箱"));
+        let log_author_input_subscription =
+            cx.subscribe(&log_author_input, |workbench, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    workbench.git_log.open_filter_menu = None;
+                    workbench.request_git_log_page(false, cx);
+                } else if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
+        let log_path_input = cx.new(|cx| InputState::new(window, cx).placeholder("例如 src/main"));
+        let log_path_input_subscription =
+            cx.subscribe(&log_path_input, |workbench, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    workbench.git_log.open_filter_menu = None;
+                    workbench.request_git_log_page(false, cx);
+                } else if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
         let settings = WorkspaceSettings::default();
         let status = match &settings_store {
             Some(_) => "准备就绪 · 请选择项目目录".to_owned(),
@@ -506,6 +696,7 @@ impl Workbench {
                     if next != workbench.theme_kind {
                         workbench.theme_kind = next;
                         sync_scrollbar_theme(cx, next);
+                        workbench.sync_diff_window_theme(cx);
                         cx.notify();
                     }
                 }
@@ -572,6 +763,20 @@ impl Workbench {
             watch_task: None,
             branch_refresh_task: None,
             git_panel: GitPanelState::default(),
+            git_log: GitLogState::default(),
+            log_ref_search,
+            _log_ref_search_subscription: log_ref_search_subscription,
+            log_text_search,
+            _log_text_search_subscription: log_text_search_subscription,
+            log_author_input,
+            _log_author_input_subscription: log_author_input_subscription,
+            log_path_input,
+            _log_path_input_subscription: log_path_input_subscription,
+            repo_diff_tab: None,
+            repo_diff_tab_active: false,
+            repo_diff_request: 0,
+            diff_in_separate_window: false,
+            diff_window: None,
             theme_kind,
             _appearance_subscription: appearance_subscription,
             _activation_subscription: activation_subscription,
@@ -657,6 +862,7 @@ impl Workbench {
         self.settings.ui.theme = preference;
         self.theme_kind = resolve_theme(preference, self.current_appearance());
         sync_scrollbar_theme(cx, self.theme_kind);
+        self.sync_diff_window_theme(cx);
         self.settings_notes.clear();
         cx.notify();
     }
@@ -715,6 +921,10 @@ impl Workbench {
         self.watch_task = None;
         self.branch_refresh_task = None;
         self.git_panel.reset();
+        self.git_log.reset();
+        self.repo_diff_tab = None;
+        self.repo_diff_tab_active = false;
+        self.repo_diff_request = self.repo_diff_request.wrapping_add(1);
     }
 
     /// Leaves the workbench for the welcome screen: a new launcher window replaces this one, so
@@ -724,6 +934,7 @@ impl Workbench {
             return;
         }
         // Stop the watcher and drop the project before this window goes away.
+        self.close_diff_window(cx);
         self.release_project();
         let replace = window.window_handle();
         let options = welcome_window_options(cx);
@@ -1228,23 +1439,518 @@ impl Workbench {
         cx.notify();
     }
 
-    fn show_git_log_unavailable(&mut self, cx: &mut Context<Self>) {
-        self.git_panel.log_hint_visible = true;
-        self.status = "Git Log 尚未提供".to_owned();
-        cx.notify();
-    }
-
-    fn clear_git_log_hint(&mut self, cx: &mut Context<Self>) {
-        if self.git_panel.log_hint_visible {
-            self.git_panel.log_hint_visible = false;
-            cx.notify();
+    fn switch_git_tab(&mut self, tab: GitPanelTab, cx: &mut Context<Self>) {
+        if self.git_panel.active_tab == tab {
+            return;
         }
+        self.git_panel.active_tab = tab;
+        match tab {
+            GitPanelTab::LocalChanges => {
+                if matches!(self.git_panel.status, GitStatusView::Idle) {
+                    self.request_git_status(true, cx);
+                }
+            }
+            GitPanelTab::Log => {
+                if matches!(self.git_log.refs, GitLogRefsView::Idle)
+                    || matches!(self.git_log.commits_view, GitLogCommitsView::Idle)
+                {
+                    self.refresh_git_log(cx);
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn close_bottom_tool(&mut self, cx: &mut Context<Self>) {
         if self.bottom_tool.take().is_some() {
             cx.notify();
         }
+    }
+
+    fn sync_diff_window_theme(&mut self, cx: &mut Context<Self>) {
+        let theme_kind = self.theme_kind;
+        if let Some((handle, entity)) = self.diff_window.clone() {
+            let ok = handle
+                .update(cx, |_, _, cx| {
+                    entity.update(cx, |win, cx| win.set_theme(theme_kind, cx));
+                })
+                .is_ok();
+            if !ok {
+                self.diff_window = None;
+            }
+        }
+    }
+
+    fn close_diff_window(&mut self, cx: &mut Context<Self>) {
+        if let Some((handle, _)) = self.diff_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+
+    fn current_log_query(&self, cx: &App) -> x_idea_git::LogQuery {
+        let text = self.log_text_search.read(cx).value().trim().to_owned();
+        let author = self.log_author_input.read(cx).value().trim().to_owned();
+        let path = self.log_path_input.read(cx).value().trim().to_owned();
+        x_idea_git::LogQuery {
+            scope: self.git_log.scope.clone(),
+            text: (!text.is_empty()).then_some(text),
+            regex: self.git_log.regex,
+            case_sensitive: self.git_log.case_sensitive,
+            author: (!author.is_empty()).then_some(author),
+            date: self.git_log.date,
+            path: (!path.is_empty()).then_some(path),
+            limit: x_idea_git::DEFAULT_LOG_PAGE_SIZE,
+        }
+    }
+
+    fn refresh_git_log(&mut self, cx: &mut Context<Self>) {
+        self.request_git_log_refs(cx);
+        self.request_git_log_page(false, cx);
+    }
+
+    fn request_git_log_refs(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.project.as_ref().map(|project| project.root.clone()) else {
+            self.git_log.refs = GitLogRefsView::Idle;
+            return;
+        };
+        self.git_log.refs_request = self.git_log.refs_request.wrapping_add(1);
+        let request = self.git_log.refs_request;
+        let epoch = self.git_log.epoch;
+        if !matches!(self.git_log.refs, GitLogRefsView::Ready(_)) {
+            self.git_log.refs = GitLogRefsView::Loading;
+        }
+        let task_root = root.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { (task_root.clone(), x_idea_git::log_refs(&task_root)) });
+        cx.spawn(async move |this, cx| {
+            let (root, result) = task.await;
+            let _ = this.update(cx, |workbench, cx| {
+                if workbench.git_log.epoch != epoch
+                    || workbench.git_log.refs_request != request
+                    || workbench.project.as_ref().map(|p| p.root.as_path()) != Some(root.as_path())
+                {
+                    return;
+                }
+                workbench.git_log.refs = match result {
+                    Ok(snapshot) => GitLogRefsView::Ready(snapshot),
+                    Err(x_idea_git::Error::NotRepository) => GitLogRefsView::NotRepository,
+                    Err(error) => GitLogRefsView::Error(git_error_text(&error)),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn request_git_log_page(&mut self, append: bool, cx: &mut Context<Self>) {
+        let Some(root) = self.project.as_ref().map(|project| project.root.clone()) else {
+            self.git_log.commits_view = GitLogCommitsView::Idle;
+            self.git_log.commits.clear();
+            self.git_log.rebuild_graph();
+            return;
+        };
+        let cursor = if append {
+            let Some(c) = self.git_log.next_cursor.clone() else {
+                return;
+            };
+            if self.git_log.commits_in_flight {
+                return;
+            }
+            Some(c)
+        } else {
+            None
+        };
+        let query = self.current_log_query(cx);
+        self.git_log.commits_request = self.git_log.commits_request.wrapping_add(1);
+        let request = self.git_log.commits_request;
+        let epoch = self.git_log.epoch;
+        self.git_log.commits_in_flight = true;
+        if !append {
+            self.git_log.commits_view = GitLogCommitsView::Loading;
+            self.git_log.has_more = false;
+            self.git_log.next_cursor = None;
+        }
+        let task_root = root.clone();
+        let task = cx.background_executor().spawn(async move {
+            let result = x_idea_git::log_page(&task_root, &query, cursor.as_ref());
+            (task_root, append, result)
+        });
+        cx.spawn(async move |this, cx| {
+            let (root, append, result) = task.await;
+            let _ = this.update(cx, |workbench, cx| {
+                if workbench.git_log.epoch != epoch
+                    || workbench.git_log.commits_request != request
+                    || workbench.project.as_ref().map(|p| p.root.as_path()) != Some(root.as_path())
+                {
+                    return;
+                }
+                workbench.git_log.commits_in_flight = false;
+                match result {
+                    Ok(page) => {
+                        workbench.git_log.is_shallow = page.is_shallow;
+                        workbench.git_log.has_more = page.has_more;
+                        workbench.git_log.next_cursor = page.next_cursor;
+                        if append {
+                            workbench.git_log.commits.extend(page.commits);
+                        } else {
+                            workbench.git_log.commits = page.commits;
+                        }
+                        workbench.git_log.rebuild_graph();
+                        workbench.git_log.commits_view = GitLogCommitsView::Ready;
+                        let selected_still_present =
+                            workbench.git_log.selected_oid.as_ref().is_some_and(|oid| {
+                                workbench.git_log.commits.iter().any(|c| &c.oid == oid)
+                            });
+                        if !selected_still_present {
+                            if let Some(first_oid) =
+                                workbench.git_log.commits.first().map(|c| c.oid.clone())
+                            {
+                                workbench.select_log_commit(first_oid, cx);
+                            } else {
+                                workbench.git_log.clear_commit_selection();
+                            }
+                        }
+                    }
+                    Err(x_idea_git::Error::StaleSnapshot) if append => {
+                        // Refs changed mid-pagination: discard cursor and reload page 1.
+                        workbench.refresh_git_log(cx);
+                    }
+                    Err(x_idea_git::Error::NotRepository) => {
+                        workbench.git_log.commits_view = GitLogCommitsView::NotRepository;
+                        workbench.git_log.commits.clear();
+                        workbench.git_log.rebuild_graph();
+                        workbench.git_log.clear_commit_selection();
+                    }
+                    Err(error) => {
+                        workbench.git_log.commits_view =
+                            GitLogCommitsView::Error(git_error_text(&error));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn select_log_scope(&mut self, scope: x_idea_git::LogRefScope, cx: &mut Context<Self>) {
+        self.git_log.open_filter_menu = None;
+        if self.git_log.scope == scope {
+            self.git_log.scope = x_idea_git::LogRefScope::All;
+        } else {
+            self.git_log.scope = scope;
+        }
+        self.request_git_log_page(false, cx);
+        cx.notify();
+    }
+
+    fn set_log_date_filter(&mut self, date: x_idea_git::LogDateFilter, cx: &mut Context<Self>) {
+        self.git_log.date = date;
+        self.git_log.open_filter_menu = None;
+        self.request_git_log_page(false, cx);
+        cx.notify();
+    }
+
+    fn clear_log_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.git_log.scope = x_idea_git::LogRefScope::All;
+        self.git_log.regex = false;
+        self.git_log.case_sensitive = false;
+        self.git_log.date = x_idea_git::LogDateFilter::All;
+        self.git_log.open_filter_menu = None;
+        self.log_text_search
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.log_author_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.log_path_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.request_git_log_page(false, cx);
+        cx.notify();
+    }
+
+    fn select_log_commit(&mut self, oid: String, cx: &mut Context<Self>) {
+        if self.git_log.selected_oid.as_deref() == Some(oid.as_str())
+            && matches!(self.git_log.details, GitCommitDetailsView::Ready(_))
+        {
+            return;
+        }
+        self.git_log.selected_oid = Some(oid.clone());
+        self.git_log.selected_changed_path = None;
+        self.git_log.expand_branches = false;
+        self.git_log.collapsed_changed_dirs.clear();
+        self.request_commit_details(oid.clone(), cx);
+        self.request_commit_branches(oid, cx);
+        cx.notify();
+    }
+
+    fn request_commit_details(&mut self, oid: String, cx: &mut Context<Self>) {
+        let Some(root) = self.project.as_ref().map(|project| project.root.clone()) else {
+            return;
+        };
+        self.git_log.details_request = self.git_log.details_request.wrapping_add(1);
+        let request = self.git_log.details_request;
+        let epoch = self.git_log.epoch;
+        self.git_log.details = GitCommitDetailsView::Loading;
+        let task_root = root.clone();
+        let task_oid = oid.clone();
+        let task = cx.background_executor().spawn(async move {
+            let result = x_idea_git::commit_details(&task_root, &task_oid);
+            (task_root, task_oid, result)
+        });
+        cx.spawn(async move |this, cx| {
+            let (root, oid, result) = task.await;
+            let _ = this.update(cx, |workbench, cx| {
+                if workbench.git_log.epoch != epoch
+                    || workbench.git_log.details_request != request
+                    || workbench.git_log.selected_oid.as_deref() != Some(oid.as_str())
+                    || workbench.project.as_ref().map(|p| p.root.as_path()) != Some(root.as_path())
+                {
+                    return;
+                }
+                workbench.git_log.details = match result {
+                    Ok(mut details) => {
+                        details
+                            .changed_files
+                            .retain(|f| !is_hidden_log_file(&f.path));
+                        GitCommitDetailsView::Ready(Box::new(details))
+                    }
+                    Err(error) => GitCommitDetailsView::Error(git_error_text(&error)),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn request_commit_branches(&mut self, oid: String, cx: &mut Context<Self>) {
+        let Some(root) = self.project.as_ref().map(|project| project.root.clone()) else {
+            return;
+        };
+        self.git_log.branches_request = self.git_log.branches_request.wrapping_add(1);
+        let request = self.git_log.branches_request;
+        let epoch = self.git_log.epoch;
+        self.git_log.branches = GitCommitBranchesView::Loading;
+        let task_root = root.clone();
+        let task_oid = oid.clone();
+        let task = cx.background_executor().spawn(async move {
+            let result = x_idea_git::commit_branches(&task_root, &task_oid);
+            (task_root, task_oid, result)
+        });
+        cx.spawn(async move |this, cx| {
+            let (root, oid, result) = task.await;
+            let _ = this.update(cx, |workbench, cx| {
+                if workbench.git_log.epoch != epoch
+                    || workbench.git_log.branches_request != request
+                    || workbench.git_log.selected_oid.as_deref() != Some(oid.as_str())
+                    || workbench.project.as_ref().map(|p| p.root.as_path()) != Some(root.as_path())
+                {
+                    return;
+                }
+                workbench.git_log.branches = match result {
+                    Ok(branches) => GitCommitBranchesView::Ready(branches),
+                    Err(error) => GitCommitBranchesView::Error(git_error_text(&error)),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_commit_file_diff(
+        &mut self,
+        file: x_idea_git::CommitFileChange,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.project.as_ref().map(|project| project.root.clone()) else {
+            return;
+        };
+        let GitCommitDetailsView::Ready(details) = &self.git_log.details else {
+            return;
+        };
+        self.git_log.selected_changed_path = Some(file.path.clone());
+        let commit_oid = details.oid.clone();
+        let commit_short = details.short_oid.clone();
+        let parent_oid = details.parents.first().cloned();
+        let file_name = git_change_short_name(&file.path);
+        let left_header = match &parent_oid {
+            Some(parent) => {
+                let short = &parent[..parent.len().min(8)];
+                match &file.orig_path {
+                    Some(orig) => format!("{short} ({})", git_change_short_name(orig)),
+                    None => short.to_owned(),
+                }
+            }
+            None => "空树 (初始提交)".to_owned(),
+        };
+        let right_header = format!("{commit_short} ({file_name})");
+        let title = format!("Repository Diff: {file_name}");
+        let key = RepositoryDiffKey {
+            commit_oid: commit_oid.clone(),
+            parent_oid: parent_oid.clone(),
+            path: file.path.clone(),
+            orig_path: file.orig_path.clone(),
+        };
+        let initial_state = RepositoryDiffState {
+            key: key.clone(),
+            title,
+            left_header,
+            right_header,
+            content: RepoDiffContent::Loading,
+            mode: self
+                .repo_diff_tab
+                .as_ref()
+                .map(|t| t.mode)
+                .unwrap_or(GitDiffMode::SideBySide),
+            active_diff_index: 0,
+            gear_menu_open: false,
+        };
+
+        self.repo_diff_request = self.repo_diff_request.wrapping_add(1);
+        let request = self.repo_diff_request;
+        let generation = self.generation;
+
+        if self.diff_in_separate_window {
+            self.show_state_in_diff_window(initial_state, cx);
+        } else {
+            self.repo_diff_tab = Some(initial_state);
+            self.repo_diff_tab_active = true;
+        }
+        cx.notify();
+
+        let task_path = file.path.clone();
+        let task_orig = file.orig_path.clone();
+        let task = cx.background_executor().spawn(async move {
+            x_idea_git::commit_file_diff(
+                &root,
+                &commit_oid,
+                parent_oid.as_deref(),
+                &task_path,
+                task_orig.as_deref(),
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |workbench, cx| {
+                if workbench.generation != generation || workbench.repo_diff_request != request {
+                    return;
+                }
+                let content = match result {
+                    Ok(snapshot) => RepoDiffContent::Ready(Box::new(snapshot)),
+                    Err(error) => RepoDiffContent::Error(git_error_text(&error)),
+                };
+                if let Some(tab) = workbench.repo_diff_tab.as_mut()
+                    && tab.key == key
+                {
+                    tab.content = content.clone();
+                }
+                if let Some((handle, entity)) = workbench.diff_window.clone() {
+                    let ok = handle
+                        .update(cx, |_, _, cx| {
+                            entity.update(cx, |win, cx| {
+                                let mut updated =
+                                    workbench.repo_diff_tab.clone().unwrap_or_else(|| {
+                                        RepositoryDiffState {
+                                            key: key.clone(),
+                                            title: format!(
+                                                "Repository Diff: {}",
+                                                git_change_short_name(&key.path)
+                                            ),
+                                            left_header: String::new(),
+                                            right_header: String::new(),
+                                            content: content.clone(),
+                                            mode: GitDiffMode::SideBySide,
+                                            active_diff_index: 0,
+                                            gear_menu_open: false,
+                                        }
+                                    });
+                                updated.content = content.clone();
+                                win.update_state(updated, cx);
+                            });
+                        })
+                        .is_ok();
+                    if !ok {
+                        workbench.diff_window = None;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn show_state_in_diff_window(&mut self, state: RepositoryDiffState, cx: &mut Context<Self>) {
+        // Keep a copy in `repo_diff_tab`? No, remove from editor tab so it lives only in the window,
+        // while keeping `repo_diff_tab` None; when async diff finishes we update `diff_window` directly!
+        let title = state.title.clone();
+        if let Some((handle, entity)) = self.diff_window.clone() {
+            let state_for_win = state.clone();
+            let updated = handle
+                .update(cx, |_, window, cx| {
+                    entity.update(cx, |win, cx| win.update_state(state_for_win, cx));
+                    window.activate_window();
+                })
+                .is_ok();
+            if updated {
+                self.repo_diff_tab = Some(state);
+                self.repo_diff_tab_active = false;
+                return;
+            }
+            self.diff_window = None;
+        }
+        let theme_kind = self.theme_kind;
+        let weak_wb = cx.entity().downgrade();
+        let options = diff_window_options(title, cx);
+        let state_for_build = state.clone();
+        self.repo_diff_tab = Some(state);
+        self.repo_diff_tab_active = false;
+        let task = gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|_| DiffWindow::new(state_for_build, theme_kind, weak_wb, window))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((any_handle, entity)) = task.await {
+                let _ = this.update(cx, |workbench, cx| {
+                    if let Some(latest) = workbench.repo_diff_tab.clone() {
+                        let _ = any_handle.update(cx, |_, _, cx| {
+                            entity.update(cx, |win, cx| win.update_state(latest, cx));
+                        });
+                    }
+                    workbench.diff_window = Some((any_handle, entity));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn pop_out_repo_diff_window(&mut self, cx: &mut Context<Self>) {
+        let Some(mut state) = self.repo_diff_tab.clone() else {
+            return;
+        };
+        state.gear_menu_open = false;
+        self.diff_in_separate_window = true;
+        self.show_state_in_diff_window(state, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn dock_repo_diff_from_window(
+        &mut self,
+        state: RepositoryDiffState,
+        handle: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .diff_window
+            .as_ref()
+            .is_some_and(|(existing, _)| *existing == handle)
+        {
+            self.diff_window = None;
+        }
+        self.diff_in_separate_window = false;
+        self.repo_diff_tab = Some(state);
+        self.repo_diff_tab_active = true;
+        let _ = self.window_handle.update(cx, |_, window, _| {
+            window.activate_window();
+        });
+        cx.notify();
     }
 
     fn select_git_selection(&mut self, selection: GitSelection, cx: &mut Context<Self>) {
@@ -1592,6 +2298,7 @@ impl Workbench {
 
     fn preview_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.tabs.open(path.clone());
+        self.repo_diff_tab_active = false;
         self.preview_request += 1;
         let request = self.preview_request;
         let generation = self.generation;
@@ -1632,6 +2339,7 @@ impl Workbench {
     }
 
     fn activate_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.repo_diff_tab_active = false;
         let path = self.tabs.activate(index).map(Path::to_path_buf);
         if let Some(path) = path {
             self.preview_file(path, cx);
@@ -1650,6 +2358,9 @@ impl Workbench {
             Some(path) => self.preview_file(path, cx),
             None => {
                 self.preview = PreviewView::Empty;
+                if self.repo_diff_tab.is_some() {
+                    self.repo_diff_tab_active = true;
+                }
                 cx.notify();
             }
         }
@@ -1658,7 +2369,10 @@ impl Workbench {
     fn toggle_bottom_tool(&mut self, tool: BottomTool, cx: &mut Context<Self>) {
         self.bottom_tool = (self.bottom_tool != Some(tool)).then_some(tool);
         if self.bottom_tool == Some(BottomTool::Git) {
-            self.request_git_status(true, cx);
+            match self.git_panel.active_tab {
+                GitPanelTab::LocalChanges => self.request_git_status(true, cx),
+                GitPanelTab::Log => self.refresh_git_log(cx),
+            }
         }
         cx.notify();
     }
@@ -3799,6 +4513,20 @@ impl Workbench {
             PreviewView::Deleted => preview_message("该文件已在 IDE 外删除。", theme.muted),
         };
 
+        let show_diff_tab = self.repo_diff_tab.is_some() && !self.diff_in_separate_window;
+        let diff_tab_active = show_diff_tab && self.repo_diff_tab_active;
+        let diff_tab_title = self
+            .repo_diff_tab
+            .as_ref()
+            .map(|tab| tab.title.clone())
+            .unwrap_or_default();
+
+        let body_content = if diff_tab_active {
+            self.render_editor_repo_diff(theme, cx)
+        } else {
+            content
+        };
+
         div()
             .flex()
             .flex_1()
@@ -3824,7 +4552,7 @@ impl Workbench {
                             .h_full()
                             .border_r_1()
                             .border_color(rgb(theme.border))
-                            .when(active == Some(index), |tab| {
+                            .when(!diff_tab_active && active == Some(index), |tab| {
                                 tab.bg(rgb(theme.editor))
                                     .border_t_2()
                                     .border_color(rgb(theme.accent))
@@ -3863,9 +4591,251 @@ impl Workbench {
                                         }),
                                     ),
                             )
+                    }))
+                    .when(show_diff_tab, |bar| {
+                        bar.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .h_full()
+                                .border_r_1()
+                                .border_color(rgb(theme.border))
+                                .when(diff_tab_active, |tab| {
+                                    tab.bg(rgb(theme.editor))
+                                        .border_t_2()
+                                        .border_color(rgb(theme.accent))
+                                })
+                                .child(
+                                    div()
+                                        .id("activate-repo-diff-tab")
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .h_full()
+                                        .pl_3()
+                                        .pr_2()
+                                        .cursor_pointer()
+                                        .text_size(px(12.5))
+                                        .child(
+                                            div().text_color(rgb(theme.accent)).child(
+                                                Icon::new(IconName::ArrowLeftRight).xsmall(),
+                                            ),
+                                        )
+                                        .child(diff_tab_title)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.repo_diff_tab_active = true;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("close-repo-diff-tab")
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px(26.))
+                                        .h_full()
+                                        .text_color(rgb(theme.muted))
+                                        .hover(move |button| button.bg(rgb(theme.hover)))
+                                        .cursor_pointer()
+                                        .child(IconName::X)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.repo_diff_tab = None;
+                                            this.repo_diff_tab_active = false;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    }),
+            )
+            .child(body_content)
+    }
+
+    fn render_editor_repo_diff(&self, theme: WorkbenchTheme, cx: &mut Context<Self>) -> AnyElement {
+        let Some(state) = self.repo_diff_tab.as_ref() else {
+            return div().into_any_element();
+        };
+        let diff_count = state.diff_count();
+        let can_step = diff_count > 1;
+        let counter = state.diff_counter_label();
+        let mode = state.mode;
+        let gear_open = state.gear_menu_open;
+
+        let toolbar = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .h(px(30.))
+            .flex_none()
+            .px_2()
+            .bg(rgb(theme.background))
+            .border_b_1()
+            .border_color(rgb(theme.border))
+            .child(if can_step {
+                git_small_icon_button("editor-diff-prev", IconName::ArrowUp, false, theme)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(tab) = this.repo_diff_tab.as_mut() {
+                            let c = tab.diff_count();
+                            tab.active_diff_index = step_diff_index(tab.active_diff_index, c, -1);
+                            cx.notify();
+                        }
+                    }))
+                    .into_any_element()
+            } else {
+                git_disabled_small_icon(IconName::ArrowUp, theme).into_any_element()
+            })
+            .child(if can_step {
+                git_small_icon_button("editor-diff-next", IconName::ArrowDown, false, theme)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(tab) = this.repo_diff_tab.as_mut() {
+                            let c = tab.diff_count();
+                            tab.active_diff_index = step_diff_index(tab.active_diff_index, c, 1);
+                            cx.notify();
+                        }
+                    }))
+                    .into_any_element()
+            } else {
+                git_disabled_small_icon(IconName::ArrowDown, theme).into_any_element()
+            })
+            .child(div().w(px(1.)).h(px(14.)).mx_1().bg(rgb(theme.border)))
+            .child(
+                div()
+                    .id("editor-diff-mode-toggle")
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .h(px(22.))
+                    .px_2()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(theme.border_strong))
+                    .bg(rgb(theme.raised))
+                    .text_size(px(11.5))
+                    .text_color(rgb(theme.text_dim))
+                    .hover(move |b| b.bg(rgb(theme.hover)))
+                    .cursor_pointer()
+                    .child(mode.label())
+                    .child(Icon::new(IconName::ChevronDown).xsmall())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(tab) = this.repo_diff_tab.as_mut() {
+                            tab.mode = tab.mode.toggled();
+                            cx.notify();
+                        }
                     })),
             )
-            .child(content)
+            .child(git_diff_disabled_pill("Do not ignore", theme))
+            .child(git_diff_disabled_pill("Highlight words", theme))
+            .child(div().w(px(1.)).h(px(14.)).mx_1().bg(rgb(theme.border)))
+            .child(
+                div()
+                    .id("editor-diff-popout-btn")
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .h(px(22.))
+                    .px_2()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(theme.border_strong))
+                    .bg(rgb(theme.raised))
+                    .text_size(px(11.5))
+                    .text_color(rgb(theme.text_dim))
+                    .hover(move |b| b.bg(rgb(theme.hover)))
+                    .cursor_pointer()
+                    .child(Icon::new(IconName::SquareArrowOutUpRight).xsmall())
+                    .child("独立窗口")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.pop_out_repo_diff_window(cx);
+                    })),
+            )
+            .child(
+                git_small_icon_button("editor-diff-gear", IconName::Settings, gear_open, theme)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(tab) = this.repo_diff_tab.as_mut() {
+                            tab.gear_menu_open = !tab.gear_menu_open;
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(git_disabled_small_icon(IconName::CircleQuestionMark, theme))
+            .child(div().flex_1())
+            .when_some(counter, |bar, text| {
+                bar.child(
+                    div()
+                        .pr_1()
+                        .text_size(px(11.5))
+                        .text_color(rgb(theme.muted))
+                        .child(text),
+                )
+            });
+
+        let gear_menu = div()
+            .id("editor-diff-gear-menu")
+            .absolute()
+            .top(px(32.))
+            .left(px(410.))
+            .w(px(230.))
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(theme.border_strong))
+            .bg(rgb(theme.background))
+            .shadow_md()
+            .occlude()
+            .child(diff_menu_disabled_row("Annotate with Git Blame", theme))
+            .child(diff_menu_disabled_row("✓ Show Line Numbers", theme))
+            .child(diff_menu_disabled_row("Show Whitespaces", theme))
+            .child(diff_menu_disabled_row("Soft-Wrap", theme))
+            .child(div().my_1().h(px(1.)).bg(rgb(theme.border)))
+            .child(
+                div()
+                    .id("editor-diff-menu-popout")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(28.))
+                    .px_3()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme.text))
+                    .hover(move |item| item.bg(rgb(theme.selected)))
+                    .cursor_pointer()
+                    .child(Icon::new(IconName::SquareArrowOutUpRight).xsmall())
+                    .child("Show Diff in Separate Window")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.pop_out_repo_diff_window(cx);
+                    })),
+            );
+
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .overflow_hidden()
+            .child(toolbar)
+            .child(render_repo_diff_body(
+                "editor-repo-diff-scroll",
+                state,
+                theme,
+            ))
+            .when(gear_open, |pane| {
+                pane.child(
+                    div()
+                        .id("editor-diff-gear-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(tab) = this.repo_diff_tab.as_mut() {
+                                tab.gear_menu_open = false;
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(gear_menu)
+            })
+            .into_any_element()
     }
 
     fn render_bottom_content(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -3926,6 +4896,9 @@ impl Workbench {
     }
 
     fn render_git_panel(&self, theme: WorkbenchTheme, cx: &mut Context<Self>) -> AnyElement {
+        let active_tab = self.git_panel.active_tab;
+        let local_active = active_tab == GitPanelTab::LocalChanges;
+        let log_active = active_tab == GitPanelTab::Log;
         let header = div()
             .flex()
             .items_center()
@@ -3952,12 +4925,20 @@ impl Workbench {
                     .h_full()
                     .px_3()
                     .text_size(px(12.5))
-                    .text_color(rgb(theme.text))
-                    .border_b_2()
-                    .border_color(rgb(theme.accent))
+                    .text_color(rgb(if local_active {
+                        theme.text
+                    } else {
+                        theme.muted
+                    }))
+                    .when(local_active, |tab| {
+                        tab.border_b_2().border_color(rgb(theme.accent))
+                    })
+                    .hover(move |tab| tab.bg(rgb(theme.hover)))
                     .cursor_pointer()
                     .child("Local Changes")
-                    .on_click(cx.listener(|this, _, _, cx| this.clear_git_log_hint(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.switch_git_tab(GitPanelTab::LocalChanges, cx)
+                    })),
             )
             .child(
                 div()
@@ -3967,25 +4948,17 @@ impl Workbench {
                     .h_full()
                     .px_3()
                     .text_size(px(12.5))
-                    .text_color(rgb(theme.disabled))
+                    .text_color(rgb(if log_active { theme.text } else { theme.muted }))
+                    .when(log_active, |tab| {
+                        tab.border_b_2().border_color(rgb(theme.accent))
+                    })
                     .hover(move |tab| tab.bg(rgb(theme.hover)))
                     .cursor_pointer()
                     .child("Log")
-                    .on_click(cx.listener(|this, _, _, cx| this.show_git_log_unavailable(cx))),
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.switch_git_tab(GitPanelTab::Log, cx)),
+                    ),
             )
-            .when(self.git_panel.log_hint_visible, |bar| {
-                bar.child(
-                    div()
-                        .ml_1()
-                        .px_2()
-                        .py(px(2.))
-                        .rounded_sm()
-                        .bg(rgb(theme.raised))
-                        .text_size(px(11.))
-                        .text_color(rgb(theme.muted))
-                        .child("Git Log 尚未提供"),
-                )
-            })
             .child(div().flex_1())
             .child(
                 div()
@@ -3999,49 +4972,54 @@ impl Workbench {
                             .on_click(cx.listener(|this, _, _, cx| this.close_bottom_tool(cx))),
                     ),
             );
-        let workbench = cx.entity();
-        let changes_width = clamp_git_changes_width(self.git_panel.changes_width);
-        let main_area: AnyElement = if self.git_panel.show_diff_preview {
-            gpui_kit::base::h_resizable("git-local-changes-split")
-                .on_resize(move |state, _, cx| {
-                    let Some(width) = state.read(cx).sizes().first().copied() else {
-                        return;
-                    };
-                    let width = clamp_git_changes_width(u32::from(width) as u16);
-                    workbench.update(cx, |workbench, _| {
-                        workbench.git_panel.changes_width = width;
-                    });
-                })
-                .child(
-                    gpui_kit::base::resizable_panel()
-                        .size(px(changes_width as f32))
-                        .size_range(
-                            px(GIT_CHANGES_WIDTH_MIN as f32)..px(GIT_CHANGES_WIDTH_MAX as f32),
-                        )
-                        .fixed()
-                        .flex_none()
-                        .child(self.render_git_changes(theme, cx)),
-                )
-                .child(gpui_kit::base::resizable_panel().child(self.render_git_diff(theme, cx)))
-                .into_any_element()
+        let body = if log_active {
+            self.render_git_log(theme, cx)
         } else {
-            self.render_git_changes(theme, cx)
+            let workbench = cx.entity();
+            let changes_width = clamp_git_changes_width(self.git_panel.changes_width);
+            let main_area: AnyElement = if self.git_panel.show_diff_preview {
+                gpui_kit::base::h_resizable("git-local-changes-split")
+                    .on_resize(move |state, _, cx| {
+                        let Some(width) = state.read(cx).sizes().first().copied() else {
+                            return;
+                        };
+                        let width = clamp_git_changes_width(u32::from(width) as u16);
+                        workbench.update(cx, |workbench, _| {
+                            workbench.git_panel.changes_width = width;
+                        });
+                    })
+                    .child(
+                        gpui_kit::base::resizable_panel()
+                            .size(px(changes_width as f32))
+                            .size_range(
+                                px(GIT_CHANGES_WIDTH_MIN as f32)..px(GIT_CHANGES_WIDTH_MAX as f32),
+                            )
+                            .fixed()
+                            .flex_none()
+                            .child(self.render_git_changes(theme, cx)),
+                    )
+                    .child(gpui_kit::base::resizable_panel().child(self.render_git_diff(theme, cx)))
+                    .into_any_element()
+            } else {
+                self.render_git_changes(theme, cx)
+            };
+            div()
+                .flex()
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_hidden()
+                .child(self.render_git_toolbar(theme, cx))
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .min_h(px(0.))
+                        .overflow_hidden()
+                        .child(main_area),
+                )
+                .into_any_element()
         };
-        let body = div()
-            .flex()
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_hidden()
-            .child(self.render_git_toolbar(theme, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .min_h(px(0.))
-                    .overflow_hidden()
-                    .child(main_area),
-            );
         div()
             .flex()
             .flex_col()
@@ -4051,6 +5029,1381 @@ impl Workbench {
             .border_color(rgb(theme.border))
             .child(header)
             .child(body)
+            .into_any_element()
+    }
+
+    fn render_git_log(&self, theme: WorkbenchTheme, cx: &mut Context<Self>) -> AnyElement {
+        let workbench = cx.entity();
+        let show_branches = self.git_log.show_branches_pane;
+        let show_details = self.git_log.show_details_pane;
+        let refs_width = clamp_log_refs_width(self.git_log.refs_width);
+        let details_width = clamp_log_details_width(self.git_log.details_width);
+
+        let left_vbar = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(2.))
+            .w(px(30.))
+            .flex_none()
+            .py_1()
+            .bg(rgb(theme.background))
+            .border_r_1()
+            .border_color(rgb(theme.border))
+            .child(
+                git_small_icon_button(
+                    "log-toggle-branches",
+                    if show_branches {
+                        IconName::ChevronLeft
+                    } else {
+                        IconName::ChevronRight
+                    },
+                    false,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.git_log.show_branches_pane = !this.git_log.show_branches_pane;
+                    cx.notify();
+                })),
+            )
+            .child(git_disabled_small_icon(IconName::Plus, theme))
+            .child(git_disabled_small_icon(IconName::ArrowDown, theme))
+            .child(
+                git_small_icon_button("log-expand-refs", IconName::ChevronsUpDown, false, theme)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.git_log.collapsed_ref_groups = [false; 3];
+                        cx.notify();
+                    })),
+            )
+            .child(
+                git_small_icon_button("log-collapse-refs", IconName::ChevronsDownUp, false, theme)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.git_log.collapsed_ref_groups = [true; 3];
+                        cx.notify();
+                    })),
+            )
+            .child(git_disabled_small_icon(IconName::Settings, theme));
+
+        let center_and_right: AnyElement = if show_details {
+            let wb_details = workbench.clone();
+            gpui_kit::base::h_resizable("git-log-center-details")
+                .on_resize(move |state, _, cx| {
+                    let Some(width) = state.read(cx).sizes().get(1).copied() else {
+                        return;
+                    };
+                    let width = clamp_log_details_width(u32::from(width) as u16);
+                    wb_details.update(cx, |wb, _| {
+                        wb.git_log.details_width = width;
+                    });
+                })
+                .child(
+                    gpui_kit::base::resizable_panel().child(self.render_git_log_commits(theme, cx)),
+                )
+                .child(
+                    gpui_kit::base::resizable_panel()
+                        .size(px(details_width as f32))
+                        .size_range(
+                            px(LOG_DETAILS_WIDTH_MIN as f32)..px(LOG_DETAILS_WIDTH_MAX as f32),
+                        )
+                        .fixed()
+                        .flex_none()
+                        .child(self.render_git_log_details(theme, cx)),
+                )
+                .into_any_element()
+        } else {
+            self.render_git_log_commits(theme, cx)
+        };
+
+        let main_split: AnyElement = if show_branches {
+            let wb_refs = workbench.clone();
+            gpui_kit::base::h_resizable("git-log-refs-split")
+                .on_resize(move |state, _, cx| {
+                    let Some(width) = state.read(cx).sizes().first().copied() else {
+                        return;
+                    };
+                    let width = clamp_log_refs_width(u32::from(width) as u16);
+                    wb_refs.update(cx, |wb, _| {
+                        wb.git_log.refs_width = width;
+                    });
+                })
+                .child(
+                    gpui_kit::base::resizable_panel()
+                        .size(px(refs_width as f32))
+                        .size_range(px(LOG_REFS_WIDTH_MIN as f32)..px(LOG_REFS_WIDTH_MAX as f32))
+                        .fixed()
+                        .flex_none()
+                        .child(self.render_git_log_refs(theme, cx)),
+                )
+                .child(gpui_kit::base::resizable_panel().child(center_and_right))
+                .into_any_element()
+        } else {
+            center_and_right
+        };
+
+        div()
+            .flex()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_hidden()
+            .child(left_vbar)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .min_h(px(0.))
+                    .overflow_hidden()
+                    .child(main_split),
+            )
+            .into_any_element()
+    }
+
+    fn render_git_log_refs(&self, theme: WorkbenchTheme, cx: &mut Context<Self>) -> AnyElement {
+        let query = self
+            .log_ref_search
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let scope = self.git_log.scope.clone();
+        let search_bar = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .h(px(30.))
+            .flex_none()
+            .px_2()
+            .border_b_1()
+            .border_color(rgb(theme.border))
+            .child(
+                div()
+                    .text_color(rgb(theme.muted))
+                    .child(Icon::new(IconName::Search).xsmall()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(Input::new(&self.log_ref_search).appearance(false).xsmall()),
+            );
+
+        let content = match &self.git_log.refs {
+            GitLogRefsView::Idle | GitLogRefsView::Loading => {
+                git_panel_message("正在读取分支引用…", theme.muted)
+            }
+            GitLogRefsView::NotRepository => git_panel_message("非 Git 仓库", theme.muted),
+            GitLogRefsView::Error(err) => {
+                git_panel_message(format!("读取分支失败：{err}"), theme.error)
+            }
+            GitLogRefsView::Ready(snapshot) => {
+                let mut rows: Vec<AnyElement> = Vec::new();
+                let all_selected = scope == x_idea_git::LogRefScope::All;
+                let head_selected = scope == x_idea_git::LogRefScope::Head;
+
+                rows.push(
+                    div()
+                        .id("log-ref-all")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_2()
+                        .h(px(24.))
+                        .px_2()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .when(all_selected, |r| r.bg(rgb(theme.selected)))
+                        .hover(move |r| r.bg(rgb(theme.hover)))
+                        .text_color(rgb(theme.text))
+                        .child("全部提交")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.git_log.scope = x_idea_git::LogRefScope::All;
+                            this.request_git_log_page(false, cx);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                );
+                rows.push(
+                    div()
+                        .id("log-ref-head")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_2()
+                        .h(px(24.))
+                        .px_2()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .when(head_selected, |r| r.bg(rgb(theme.selected)))
+                        .hover(move |r| r.bg(rgb(theme.hover)))
+                        .text_color(rgb(theme.text_dim))
+                        .child("HEAD (Current Branch)")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.select_log_scope(x_idea_git::LogRefScope::Head, cx);
+                        }))
+                        .into_any_element(),
+                );
+
+                let groups: [(&str, usize, &[x_idea_git::LogRef]); 3] = [
+                    ("Local", 0, &snapshot.local),
+                    ("Remote", 1, &snapshot.remote),
+                    ("Tags", 2, &snapshot.tags),
+                ];
+                for (group_name, g_idx, refs) in groups {
+                    let filtered: Vec<&x_idea_git::LogRef> = refs
+                        .iter()
+                        .filter(|r| {
+                            query.is_empty() || r.display_name.to_ascii_lowercase().contains(&query)
+                        })
+                        .collect();
+                    if filtered.is_empty() && g_idx == 2 {
+                        continue;
+                    }
+                    let collapsed = self.git_log.collapsed_ref_groups[g_idx];
+                    rows.push(
+                        div()
+                            .id(format!("log-ref-group-{g_idx}"))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1()
+                            .h(px(24.))
+                            .px_2()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(move |r| r.bg(rgb(theme.hover)))
+                            .text_size(px(12.))
+                            .child(
+                                div().w(px(14.)).text_color(rgb(theme.muted)).child(
+                                    Icon::new(if collapsed {
+                                        IconName::ChevronRight
+                                    } else {
+                                        IconName::ChevronDown
+                                    })
+                                    .xsmall(),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme.text))
+                                    .child(group_name),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.git_log.collapsed_ref_groups[g_idx] =
+                                    !this.git_log.collapsed_ref_groups[g_idx];
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                    );
+                    if collapsed {
+                        continue;
+                    }
+                    for (idx, item) in filtered.into_iter().enumerate() {
+                        let ref_scope = x_idea_git::LogRefScope::Ref(item.full_name.clone());
+                        let is_selected = scope == ref_scope;
+                        let icon_color = if item.is_current {
+                            theme.warning
+                        } else if item.kind == x_idea_git::LogRefKind::Remote {
+                            theme.yaml
+                        } else {
+                            theme.muted
+                        };
+                        rows.push(
+                            div()
+                                .id(format!("log-ref-{g_idx}-{idx}"))
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap_2()
+                                .h(px(24.))
+                                .pl(px(22.))
+                                .pr_2()
+                                .rounded_sm()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .when(is_selected, |r| r.bg(rgb(theme.selected)))
+                                .hover(move |r| r.bg(rgb(theme.hover)))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_color(rgb(icon_color))
+                                        .child(Icon::new(IconName::GitBranch).xsmall()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(12.))
+                                        .when(item.is_current, |t| {
+                                            t.font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(theme.text))
+                                        })
+                                        .when(!item.is_current, |t| {
+                                            t.text_color(rgb(theme.text_dim))
+                                        })
+                                        .child(item.display_name.clone()),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_log_scope(ref_scope.clone(), cx);
+                                }))
+                                .into_any_element(),
+                        );
+                    }
+                }
+                div()
+                    .id("git-log-refs-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .p_1()
+                    .overflow_scroll()
+                    .children(rows)
+                    .into_any_element()
+            }
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .overflow_hidden()
+            .bg(rgb(theme.background))
+            .border_r_1()
+            .border_color(rgb(theme.border))
+            .child(search_bar)
+            .child(content)
+            .into_any_element()
+    }
+
+    fn render_git_log_commits(&self, theme: WorkbenchTheme, cx: &mut Context<Self>) -> AnyElement {
+        let open_menu = self.git_log.open_filter_menu;
+        let author_val = self.log_author_input.read(cx).value().trim().to_owned();
+        let path_val = self.log_path_input.read(cx).value().trim().to_owned();
+        let text_val = self.log_text_search.read(cx).value().trim().to_owned();
+        let has_any_filter = self.git_log.scope != x_idea_git::LogRefScope::All
+            || !text_val.is_empty()
+            || !author_val.is_empty()
+            || !path_val.is_empty()
+            || self.git_log.date != x_idea_git::LogDateFilter::All;
+
+        let branch_label = match &self.git_log.scope {
+            x_idea_git::LogRefScope::All => "Branch".to_owned(),
+            x_idea_git::LogRefScope::Head => "Branch: HEAD".to_owned(),
+            x_idea_git::LogRefScope::Ref(r) => {
+                let short = r
+                    .strip_prefix("refs/heads/")
+                    .or_else(|| r.strip_prefix("refs/remotes/"))
+                    .or_else(|| r.strip_prefix("refs/tags/"))
+                    .unwrap_or(r);
+                format!("Branch: {short}")
+            }
+        };
+        let user_label = if author_val.is_empty() {
+            "User".to_owned()
+        } else {
+            format!("User: {author_val}")
+        };
+        let date_label = if self.git_log.date == x_idea_git::LogDateFilter::All {
+            "Date".to_owned()
+        } else {
+            format!("Date: {}", self.git_log.date.label())
+        };
+        let path_label = if path_val.is_empty() {
+            "Paths".to_owned()
+        } else {
+            format!("Paths: {path_val}")
+        };
+
+        let filter_bar =
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .h(px(30.))
+                .flex_none()
+                .px_2()
+                .bg(rgb(theme.background))
+                .border_b_1()
+                .border_color(rgb(theme.border))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .w(px(210.))
+                        .h(px(22.))
+                        .px_1()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(rgb(theme.border_strong))
+                        .bg(rgb(theme.editor))
+                        .child(
+                            div()
+                                .text_color(rgb(theme.muted))
+                                .child(Icon::new(IconName::Search).xsmall()),
+                        )
+                        .child(
+                            div().flex_1().min_w(px(0.)).child(
+                                Input::new(&self.log_text_search).appearance(false).xsmall(),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .id("log-filter-regex")
+                                .px(px(3.))
+                                .rounded(px(3.))
+                                .text_size(px(10.5))
+                                .cursor_pointer()
+                                .when(self.git_log.regex, |b| {
+                                    b.bg(rgb(theme.accent_soft)).text_color(rgb(theme.accent))
+                                })
+                                .when(!self.git_log.regex, |b| b.text_color(rgb(theme.muted)))
+                                .hover(move |b| b.bg(rgb(theme.hover)))
+                                .child(".*")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.git_log.regex = !this.git_log.regex;
+                                    this.request_git_log_page(false, cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("log-filter-case")
+                                .px(px(3.))
+                                .rounded(px(3.))
+                                .text_size(px(10.5))
+                                .cursor_pointer()
+                                .when(self.git_log.case_sensitive, |b| {
+                                    b.bg(rgb(theme.accent_soft)).text_color(rgb(theme.accent))
+                                })
+                                .when(!self.git_log.case_sensitive, |b| {
+                                    b.text_color(rgb(theme.muted))
+                                })
+                                .hover(move |b| b.bg(rgb(theme.hover)))
+                                .child("Cc")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.git_log.case_sensitive = !this.git_log.case_sensitive;
+                                    this.request_git_log_page(false, cx);
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(log_filter_pill(
+                    "log-filter-branch",
+                    branch_label,
+                    self.git_log.scope != x_idea_git::LogRefScope::All
+                        || open_menu == Some(LogFilterMenu::Branch),
+                    theme,
+                    cx.listener(|this, _, _, cx| {
+                        this.git_log.open_filter_menu = (this.git_log.open_filter_menu
+                            != Some(LogFilterMenu::Branch))
+                        .then_some(LogFilterMenu::Branch);
+                        cx.notify();
+                    }),
+                ))
+                .child(log_filter_pill(
+                    "log-filter-user",
+                    user_label,
+                    !author_val.is_empty() || open_menu == Some(LogFilterMenu::User),
+                    theme,
+                    cx.listener(|this, _, _, cx| {
+                        this.git_log.open_filter_menu = (this.git_log.open_filter_menu
+                            != Some(LogFilterMenu::User))
+                        .then_some(LogFilterMenu::User);
+                        cx.notify();
+                    }),
+                ))
+                .child(log_filter_pill(
+                    "log-filter-date",
+                    date_label,
+                    self.git_log.date != x_idea_git::LogDateFilter::All
+                        || open_menu == Some(LogFilterMenu::Date),
+                    theme,
+                    cx.listener(|this, _, _, cx| {
+                        this.git_log.open_filter_menu = (this.git_log.open_filter_menu
+                            != Some(LogFilterMenu::Date))
+                        .then_some(LogFilterMenu::Date);
+                        cx.notify();
+                    }),
+                ))
+                .child(log_filter_pill(
+                    "log-filter-paths",
+                    path_label,
+                    !path_val.is_empty() || open_menu == Some(LogFilterMenu::Paths),
+                    theme,
+                    cx.listener(|this, _, _, cx| {
+                        this.git_log.open_filter_menu = (this.git_log.open_filter_menu
+                            != Some(LogFilterMenu::Paths))
+                        .then_some(LogFilterMenu::Paths);
+                        cx.notify();
+                    }),
+                ))
+                .when(has_any_filter, |bar| {
+                    bar.child(
+                        div()
+                            .id("log-filter-clear")
+                            .flex()
+                            .items_center()
+                            .h(px(22.))
+                            .px_2()
+                            .rounded_sm()
+                            .text_size(px(11.))
+                            .text_color(rgb(theme.muted))
+                            .hover(move |b| b.bg(rgb(theme.hover)).text_color(rgb(theme.text)))
+                            .cursor_pointer()
+                            .child("清除")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.clear_log_filters(window, cx);
+                            })),
+                    )
+                })
+                .child(div().flex_1())
+                .child(
+                    git_small_icon_button("log-refresh", IconName::RefreshCw, false, theme)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.refresh_git_log(cx);
+                        })),
+                )
+                .child(
+                    git_small_icon_button(
+                        "log-toggle-details",
+                        IconName::PanelRight,
+                        self.git_log.show_details_pane,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.git_log.show_details_pane = !this.git_log.show_details_pane;
+                        cx.notify();
+                    })),
+                );
+
+        let list = match &self.git_log.commits_view {
+            GitLogCommitsView::Idle | GitLogCommitsView::Loading => {
+                git_panel_message("正在读取提交历史…", theme.muted)
+            }
+            GitLogCommitsView::NotRepository => {
+                git_panel_message("此项目不是 Git 仓库", theme.muted)
+            }
+            GitLogCommitsView::Error(err) => {
+                git_panel_message(format!("读取提交历史失败：{err}"), theme.error)
+            }
+            GitLogCommitsView::Ready if self.git_log.commits.is_empty() => {
+                git_panel_message("没有匹配的提交记录", theme.muted)
+            }
+            GitLogCommitsView::Ready => {
+                let commit_count = self.git_log.commits.len();
+                let item_count = commit_count + usize::from(self.git_log.has_more);
+                let max_lanes = self
+                    .git_log
+                    .graph_rows
+                    .iter()
+                    .map(|r| r.max_lanes)
+                    .max()
+                    .unwrap_or(1)
+                    .min(8);
+                let is_shallow = self.git_log.is_shallow;
+
+                let virtual_list = uniform_list(
+                    "git-log-commits-list",
+                    item_count,
+                    cx.processor(
+                        move |workbench, visible_range: std::ops::Range<usize>, _, cx| {
+                            if workbench.git_log.has_more
+                                && !workbench.git_log.commits_in_flight
+                                && visible_range.end
+                                    >= workbench.git_log.commits.len().saturating_sub(15)
+                            {
+                                let entity = cx.entity().downgrade();
+                                cx.defer(move |cx| {
+                                    let _ = entity.update(cx, |wb, cx| {
+                                        wb.request_git_log_page(true, cx);
+                                    });
+                                });
+                            }
+
+                            let theme = workbench.theme();
+                            let theme_kind = workbench.theme_kind;
+                            let mut rendered = Vec::with_capacity(
+                                visible_range.end.saturating_sub(visible_range.start),
+                            );
+
+                            for idx in visible_range {
+                                if idx >= workbench.git_log.commits.len() {
+                                    let loading_more = workbench.git_log.commits_in_flight;
+                                    rendered.push(
+                                        div()
+                                            .id("git-log-load-more")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w_full()
+                                            .h(px(25.))
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(theme.accent))
+                                            .hover(move |r| r.bg(rgb(theme.hover)))
+                                            .cursor_pointer()
+                                            .child(if loading_more {
+                                                "正在加载更多提交…"
+                                            } else {
+                                                "加载更多提交…"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.request_git_log_page(true, cx);
+                                            }))
+                                            .into_any_element(),
+                                    );
+                                    continue;
+                                }
+
+                                let commit = &workbench.git_log.commits[idx];
+                                let selected = workbench.git_log.selected_oid.as_deref()
+                                    == Some(commit.oid.as_str());
+                                let oid = commit.oid.clone();
+                                let graph_cell = workbench.git_log.graph_rows.get(idx).map(|row| {
+                                    let has_stem = workbench
+                                        .git_log
+                                        .top_stems
+                                        .get(idx)
+                                        .copied()
+                                        .unwrap_or(false);
+                                    render_commit_graph_row(row, has_stem, max_lanes, theme_kind)
+                                });
+                                let subject_color = if commit.is_merge() {
+                                    theme.muted
+                                } else {
+                                    theme.text
+                                };
+                                let badges = compact_ref_badges(&commit.refs)
+                                    .into_iter()
+                                    .take(3)
+                                    .map(|badge| render_log_ref_badge(&badge, theme))
+                                    .collect::<Vec<_>>();
+                                let date_text = format_commit_timestamp(commit.committer_timestamp);
+
+                                rendered.push(
+                                    div()
+                                        .id(format!("git-log-commit-{idx}"))
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .w_full()
+                                        .h(px(25.))
+                                        .pr_3()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .when(selected, |r| r.bg(rgb(theme.selected)))
+                                        .hover(move |r| r.bg(rgb(theme.hover)))
+                                        .when_some(graph_cell, |r, cell| r.child(cell))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(12.))
+                                                .text_color(rgb(subject_color))
+                                                .child(commit.subject.clone()),
+                                        )
+                                        .when(!badges.is_empty(), |r| {
+                                            r.child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .flex_none()
+                                                    .children(badges),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .w(px(92.))
+                                                .flex_none()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(11.5))
+                                                .text_color(rgb(theme.text_dim))
+                                                .child(commit.author_name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(108.))
+                                                .flex_none()
+                                                .flex()
+                                                .justify_end()
+                                                .text_size(px(11.))
+                                                .text_color(rgb(theme.muted))
+                                                .child(date_text),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.select_log_commit(oid.clone(), cx);
+                                        }))
+                                        .into_any_element(),
+                                );
+                            }
+                            rendered
+                        },
+                    ),
+                )
+                .flex_1()
+                .size_full()
+                .track_scroll(&self.git_log.scroll_handle);
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_hidden()
+                    .when(is_shallow, |col| {
+                        col.child(
+                            div()
+                                .flex_none()
+                                .px_3()
+                                .py_1()
+                                .bg(rgb(theme.raised))
+                                .border_b_1()
+                                .border_color(rgb(theme.border))
+                                .text_size(px(11.))
+                                .text_color(rgb(theme.warning))
+                                .child("浅克隆仓库：仅显示本地已拉取的历史提交"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("git-log-commits-viewport")
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .overflow_hidden()
+                            .child(virtual_list)
+                            .vertical_scrollbar(&self.git_log.scroll_handle),
+                    )
+                    .into_any_element()
+            }
+        };
+
+        let popover = open_menu.map(|menu| self.render_git_log_filter_popover(menu, theme, cx));
+
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .overflow_hidden()
+            .bg(rgb(theme.editor))
+            .child(filter_bar)
+            .child(list)
+            .when_some(popover, |pane, menu| {
+                pane.child(
+                    div()
+                        .id("log-filter-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.git_log.open_filter_menu = None;
+                            cx.notify();
+                        })),
+                )
+                .child(menu)
+            })
+            .into_any_element()
+    }
+
+    fn render_git_log_filter_popover(
+        &self,
+        menu: LogFilterMenu,
+        theme: WorkbenchTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let left_offset = match menu {
+            LogFilterMenu::Branch => px(222.),
+            LogFilterMenu::User => px(290.),
+            LogFilterMenu::Date => px(350.),
+            LogFilterMenu::Paths => px(410.),
+        };
+        let mut container = div()
+            .id("log-filter-popover")
+            .absolute()
+            .top(px(32.))
+            .left(left_offset)
+            .w(px(230.))
+            .max_h(px(260.))
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(theme.border_strong))
+            .bg(rgb(theme.background))
+            .shadow_md()
+            .occlude()
+            .flex()
+            .flex_col()
+            .gap_1();
+
+        match menu {
+            LogFilterMenu::Branch => {
+                container = container
+                    .child(
+                        div()
+                            .id("pop-branch-all")
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .text_size(px(12.))
+                            .hover(move |r| r.bg(rgb(theme.hover)))
+                            .cursor_pointer()
+                            .child("全部分支")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.git_log.scope = x_idea_git::LogRefScope::All;
+                                this.git_log.open_filter_menu = None;
+                                this.request_git_log_page(false, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("pop-branch-head")
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .text_size(px(12.))
+                            .hover(move |r| r.bg(rgb(theme.hover)))
+                            .cursor_pointer()
+                            .child("HEAD (当前分支)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.select_log_scope(x_idea_git::LogRefScope::Head, cx);
+                            })),
+                    );
+                if let GitLogRefsView::Ready(snapshot) = &self.git_log.refs {
+                    let branch_rows = snapshot
+                        .local
+                        .iter()
+                        .chain(snapshot.remote.iter())
+                        .take(15)
+                        .enumerate()
+                        .map(|(i, r)| {
+                            let scope = x_idea_git::LogRefScope::Ref(r.full_name.clone());
+                            div()
+                                .id(format!("pop-branch-{i}"))
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(12.))
+                                .hover(move |row| row.bg(rgb(theme.hover)))
+                                .cursor_pointer()
+                                .child(r.display_name.clone())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_log_scope(scope.clone(), cx);
+                                }))
+                                .into_any_element()
+                        })
+                        .collect::<Vec<_>>();
+                    container = container.child(
+                        div()
+                            .id("pop-branch-scroll")
+                            .flex()
+                            .flex_col()
+                            .max_h(px(170.))
+                            .overflow_scroll()
+                            .children(branch_rows),
+                    );
+                }
+            }
+            LogFilterMenu::User => {
+                let mut authors: Vec<String> = self
+                    .git_log
+                    .commits
+                    .iter()
+                    .map(|c| c.author_name.clone())
+                    .collect();
+                authors.sort();
+                authors.dedup();
+                container = container
+                    .child(Input::new(&self.log_author_input).xsmall())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(action_button("pop-user-apply", "筛选", theme).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.git_log.open_filter_menu = None;
+                                    this.request_git_log_page(false, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(action_button("pop-user-clear", "清空", theme).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.log_author_input
+                                        .update(cx, |i, cx| i.set_value("", window, cx));
+                                    this.git_log.open_filter_menu = None;
+                                    this.request_git_log_page(false, cx);
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .children(authors.into_iter().take(8).enumerate().map(|(i, author)| {
+                        let value = author.clone();
+                        div()
+                            .id(format!("pop-author-{i}"))
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .text_size(px(12.))
+                            .hover(move |r| r.bg(rgb(theme.hover)))
+                            .cursor_pointer()
+                            .child(author)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let v = value.clone();
+                                this.log_author_input
+                                    .update(cx, |input, cx| input.set_value(v, window, cx));
+                                this.git_log.open_filter_menu = None;
+                                this.request_git_log_page(false, cx);
+                                cx.notify();
+                            }))
+                    }));
+            }
+            LogFilterMenu::Date => {
+                let options = [
+                    x_idea_git::LogDateFilter::All,
+                    x_idea_git::LogDateFilter::Last24Hours,
+                    x_idea_git::LogDateFilter::Last7Days,
+                    x_idea_git::LogDateFilter::Last30Days,
+                    x_idea_git::LogDateFilter::LastYear,
+                ];
+                container = container.children(options.into_iter().enumerate().map(|(i, opt)| {
+                    let selected = self.git_log.date == opt;
+                    div()
+                        .id(format!("pop-date-{i}"))
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .text_size(px(12.))
+                        .when(selected, |r| r.bg(rgb(theme.selected)))
+                        .hover(move |r| r.bg(rgb(theme.hover)))
+                        .cursor_pointer()
+                        .child(opt.label())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_log_date_filter(opt, cx);
+                        }))
+                }));
+            }
+            LogFilterMenu::Paths => {
+                container = container
+                    .child(Input::new(&self.log_path_input).xsmall())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(action_button("pop-path-apply", "筛选", theme).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.git_log.open_filter_menu = None;
+                                    this.request_git_log_page(false, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(action_button("pop-path-clear", "清空", theme).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.log_path_input
+                                        .update(cx, |i, cx| i.set_value("", window, cx));
+                                    this.git_log.open_filter_menu = None;
+                                    this.request_git_log_page(false, cx);
+                                    cx.notify();
+                                }),
+                            )),
+                    );
+            }
+        }
+        container.into_any_element()
+    }
+
+    fn render_git_log_details(&self, theme: WorkbenchTheme, cx: &mut Context<Self>) -> AnyElement {
+        let workbench = cx.entity();
+        let top_height = clamp_log_details_top_height(self.git_log.details_top_height);
+        let root_name = self
+            .project
+            .as_ref()
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "repository".to_owned());
+
+        let changed_files_toolbar = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .h(px(30.))
+            .flex_none()
+            .px_2()
+            .bg(rgb(theme.background))
+            .border_b_1()
+            .border_color(rgb(theme.border))
+            .child(
+                git_small_icon_button("log-cf-show-diff", IconName::FileDiff, false, theme)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let chosen = match &this.git_log.details {
+                            GitCommitDetailsView::Ready(details) => this
+                                .git_log
+                                .selected_changed_path
+                                .as_ref()
+                                .and_then(|sel| {
+                                    details.changed_files.iter().find(|f| &f.path == sel)
+                                })
+                                .or_else(|| details.changed_files.first())
+                                .cloned(),
+                            _ => None,
+                        };
+                        if let Some(file) = chosen {
+                            this.open_commit_file_diff(file, cx);
+                        }
+                    })),
+            )
+            .child(
+                git_small_icon_button(
+                    "log-cf-group-dir",
+                    IconName::FolderTree,
+                    self.git_log.group_changed_files_by_dir,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.git_log.group_changed_files_by_dir =
+                        !this.git_log.group_changed_files_by_dir;
+                    cx.notify();
+                })),
+            )
+            .child(div().flex_1())
+            .child(
+                git_small_icon_button("log-cf-expand", IconName::ChevronsUpDown, false, theme)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.git_log.collapsed_changed_dirs.clear();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                git_small_icon_button("log-cf-collapse", IconName::ChevronsDownUp, false, theme)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let GitCommitDetailsView::Ready(details) = &this.git_log.details {
+                            this.git_log.collapsed_changed_dirs =
+                                collect_changed_file_dir_keys(&details.changed_files);
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(
+                git_small_icon_button("log-cf-close", IconName::X, false, theme).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.git_log.show_details_pane = false;
+                        cx.notify();
+                    }),
+                ),
+            );
+
+        let changed_files_list = match &self.git_log.details {
+            GitCommitDetailsView::Empty => git_panel_message("选择提交以查看变更文件", theme.muted),
+            GitCommitDetailsView::Loading => git_panel_message("正在读取变更文件…", theme.muted),
+            GitCommitDetailsView::Error(err) => {
+                git_panel_message(format!("读取失败：{err}"), theme.error)
+            }
+            GitCommitDetailsView::Ready(details) if details.changed_files.is_empty() => {
+                git_panel_message("此提交无文件变更", theme.muted)
+            }
+            GitCommitDetailsView::Ready(details) => {
+                let rows = build_changed_files_tree(
+                    &root_name,
+                    &details.changed_files,
+                    &self.git_log.collapsed_changed_dirs,
+                    self.git_log.group_changed_files_by_dir,
+                );
+                let items = rows
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, row)| match row {
+                        ChangedFileRow::Directory {
+                            key,
+                            label,
+                            depth,
+                            file_count,
+                            collapsed,
+                        } => div()
+                            .id(format!("log-cf-dir-{idx}"))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1()
+                            .h(px(24.))
+                            .pl(px(8. + (depth as f32) * 14.))
+                            .pr_2()
+                            .rounded_sm()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .hover(move |r| r.bg(rgb(theme.hover)))
+                            .child(
+                                div()
+                                    .w(px(14.))
+                                    .flex_none()
+                                    .text_color(rgb(theme.muted))
+                                    .child(
+                                        Icon::new(if collapsed {
+                                            IconName::ChevronRight
+                                        } else {
+                                            IconName::ChevronDown
+                                        })
+                                        .xsmall(),
+                                    ),
+                            )
+                            .child(file_icon_badge(FileIconKind::Directory, !collapsed, theme))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme.text))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .ml_1()
+                                    .flex_none()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme.muted))
+                                    .child(format!("{file_count} 项")),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.git_log.collapsed_changed_dirs.remove(&key) {
+                                    this.git_log.collapsed_changed_dirs.insert(key.clone());
+                                }
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                        ChangedFileRow::File {
+                            change,
+                            name,
+                            directory_hint,
+                            depth,
+                        } => {
+                            let selected =
+                                self.git_log.selected_changed_path.as_ref() == Some(&change.path);
+                            let icon_kind = classify_file_icon(&change.path, NodeKind::File);
+                            let name_color = change_kind_color(change.change, theme);
+                            div()
+                                .id(format!("log-cf-file-{idx}"))
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap_2()
+                                .h(px(24.))
+                                .pl(px(16. + (depth as f32) * 14.))
+                                .pr_2()
+                                .rounded_sm()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .when(selected, |r| r.bg(rgb(theme.selected)))
+                                .hover(move |r| r.bg(rgb(theme.hover)))
+                                .child(file_icon_badge(icon_kind, false, theme))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(name_color))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(name),
+                                )
+                                .when(!directory_hint.is_empty(), |r| {
+                                    r.child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(theme.muted))
+                                            .child(directory_hint),
+                                    )
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_commit_file_diff(change.clone(), cx);
+                                }))
+                                .into_any_element()
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                div()
+                    .id("git-log-cf-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .py_1()
+                    .overflow_scroll()
+                    .children(items)
+                    .into_any_element()
+            }
+        };
+
+        let top_pane = div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h(px(0.))
+            .overflow_hidden()
+            .bg(rgb(theme.background))
+            .border_b_1()
+            .border_color(rgb(theme.border))
+            .child(changed_files_toolbar)
+            .child(changed_files_list);
+
+        let bottom_pane = match &self.git_log.details {
+            GitCommitDetailsView::Empty => git_panel_message("未选择提交", theme.muted),
+            GitCommitDetailsView::Loading => git_panel_message("正在加载提交详情…", theme.muted),
+            GitCommitDetailsView::Error(err) => {
+                git_panel_message(format!("详情读取失败：{err}"), theme.error)
+            }
+            GitCommitDetailsView::Ready(details) => {
+                let timestamp = format_commit_timestamp(details.committer_timestamp);
+                let branches_line: AnyElement = match &self.git_log.branches {
+                    GitCommitBranchesView::Idle | GitCommitBranchesView::Loading => div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(theme.muted))
+                        .child("正在查询所属分支…")
+                        .into_any_element(),
+                    GitCommitBranchesView::Error(err) => div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(theme.muted))
+                        .child(format!("无法读取所属分支：{err}"))
+                        .into_any_element(),
+                    GitCommitBranchesView::Ready(branches) if branches.is_empty() => div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(theme.muted))
+                        .child("不在任何本地或远端分支上")
+                        .into_any_element(),
+                    GitCommitBranchesView::Ready(branches) => {
+                        let expand = self.git_log.expand_branches;
+                        let limit = if expand { branches.len() } else { 3 };
+                        let shown = branches
+                            .iter()
+                            .take(limit)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let has_more_branches = !expand && branches.len() > 3;
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(11.5))
+                            .text_color(rgb(theme.muted))
+                            .child(format!("In {} branches: {shown}", branches.len()))
+                            .when(has_more_branches, |row| {
+                                row.child(
+                                    div()
+                                        .id("log-branches-show-all")
+                                        .text_color(rgb(theme.accent))
+                                        .cursor_pointer()
+                                        .child("Show all")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.git_log.expand_branches = true;
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .into_any_element()
+                    }
+                };
+                div()
+                    .id("git-log-detail-meta-scroll")
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .size_full()
+                    .min_h(px(0.))
+                    .p_3()
+                    .overflow_scroll()
+                    .bg(rgb(theme.background))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme.text))
+                            .child(details.subject.clone()),
+                    )
+                    .when(!details.body.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(theme.text_dim))
+                                .child(details.body.clone()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(rgb(theme.text_dim))
+                            .child(format!(
+                                "{} {} <{}> on {timestamp}",
+                                details.short_oid, details.author_name, details.author_email
+                            )),
+                    )
+                    .child(branches_line)
+                    .into_any_element()
+            }
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .overflow_hidden()
+            .border_l_1()
+            .border_color(rgb(theme.border))
+            .child(
+                gpui_kit::base::v_resizable("git-log-details-vertical")
+                    .on_resize(move |state, _, cx| {
+                        let Some(height) = state.read(cx).sizes().first().copied() else {
+                            return;
+                        };
+                        let height = clamp_log_details_top_height(u32::from(height) as u16);
+                        workbench.update(cx, |wb, _| {
+                            wb.git_log.details_top_height = height;
+                        });
+                    })
+                    .child(
+                        gpui_kit::base::resizable_panel()
+                            .size(px(top_height as f32))
+                            .size_range(
+                                px(LOG_DETAILS_TOP_HEIGHT_MIN as f32)
+                                    ..px(LOG_DETAILS_TOP_HEIGHT_MAX as f32),
+                            )
+                            .fixed()
+                            .flex_none()
+                            .child(top_pane),
+                    )
+                    .child(gpui_kit::base::resizable_panel().child(bottom_pane)),
+            )
             .into_any_element()
     }
 
@@ -4069,7 +6422,6 @@ impl Workbench {
             .child(
                 git_small_icon_button("git-refresh", IconName::RefreshCw, false, theme).on_click(
                     cx.listener(|this, _, _, cx| {
-                        this.git_panel.log_hint_visible = false;
                         this.request_git_status(true, cx);
                         cx.notify();
                     }),
@@ -4135,6 +6487,7 @@ impl Workbench {
                         div()
                             .id(format!("git-group-{}", git_group_index(group)))
                             .flex()
+                            .flex_none()
                             .items_center()
                             .gap_1()
                             .h(px(26.))
@@ -4198,6 +6551,7 @@ impl Workbench {
                         let row = div()
                             .id(format!("git-change-{index}"))
                             .flex()
+                            .flex_none()
                             .items_center()
                             .gap_2()
                             .h(px(24.))
@@ -4509,12 +6863,20 @@ impl Workbench {
                     git_panel_message(reason.clone(), theme.muted)
                 }
                 x_idea_git::Diff::Text { hunks, truncated } => match diff_mode {
-                    GitDiffMode::SideBySide => {
-                        render_git_side_by_side_diff(hunks, *truncated, active_diff_index, theme)
-                    }
-                    GitDiffMode::Unified => {
-                        render_git_text_diff(hunks, *truncated, active_diff_index, theme)
-                    }
+                    GitDiffMode::SideBySide => render_git_side_by_side_diff(
+                        "git-diff-side-by-side-scroll",
+                        hunks,
+                        *truncated,
+                        active_diff_index,
+                        theme,
+                    ),
+                    GitDiffMode::Unified => render_git_text_diff(
+                        "git-diff-scroll",
+                        hunks,
+                        *truncated,
+                        active_diff_index,
+                        theme,
+                    ),
                 },
             },
         };
@@ -5722,457 +8084,70 @@ fn git_side_by_side_headers(
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct SideBySideCell {
-    line: Option<u32>,
-    text: String,
-    kind: x_idea_git::DiffLineKind,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum SideBySideRow {
-    HunkHeader(String),
-    Line {
-        left: Option<SideBySideCell>,
-        right: Option<SideBySideCell>,
-        change_block: Option<usize>,
-    },
-    Meta(String),
-}
-
-fn count_diff_changes(hunks: &[x_idea_git::DiffHunk]) -> usize {
-    let mut blocks = 0usize;
-    for hunk in hunks {
-        let mut in_change = false;
-        for line in &hunk.lines {
-            match line.kind {
-                x_idea_git::DiffLineKind::Added | x_idea_git::DiffLineKind::Removed => {
-                    if !in_change {
-                        blocks += 1;
-                        in_change = true;
-                    }
-                }
-                x_idea_git::DiffLineKind::Context | x_idea_git::DiffLineKind::Meta => {
-                    in_change = false;
-                }
-            }
-        }
-    }
-    blocks
-}
-
-fn step_diff_index(current: usize, total: usize, delta: isize) -> usize {
-    if total == 0 {
-        return 0;
-    }
-    let current = (current % total) as isize;
-    let total_i = total as isize;
-    (((current + delta) % total_i) + total_i) as usize % total
-}
-
-fn build_side_by_side_rows(hunks: &[x_idea_git::DiffHunk]) -> Vec<SideBySideRow> {
-    let mut rows = Vec::new();
-    let mut change_block_index = 0usize;
-    for hunk in hunks {
-        rows.push(SideBySideRow::HunkHeader(format!(
-            "@@ -{},{} +{},{} @@",
-            hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
-        )));
-        let lines = &hunk.lines;
-        let mut i = 0;
-        while i < lines.len() {
-            match lines[i].kind {
-                x_idea_git::DiffLineKind::Context => {
-                    let line = &lines[i];
-                    rows.push(SideBySideRow::Line {
-                        left: Some(SideBySideCell {
-                            line: line.old_line,
-                            text: line.text.clone(),
-                            kind: x_idea_git::DiffLineKind::Context,
-                        }),
-                        right: Some(SideBySideCell {
-                            line: line.new_line,
-                            text: line.text.clone(),
-                            kind: x_idea_git::DiffLineKind::Context,
-                        }),
-                        change_block: None,
-                    });
-                    i += 1;
-                }
-                x_idea_git::DiffLineKind::Meta => {
-                    rows.push(SideBySideRow::Meta(lines[i].text.clone()));
-                    i += 1;
-                }
-                x_idea_git::DiffLineKind::Removed | x_idea_git::DiffLineKind::Added => {
-                    let block_id = change_block_index;
-                    change_block_index += 1;
-                    let mut removed = Vec::new();
-                    let mut added = Vec::new();
-                    while i < lines.len()
-                        && matches!(
-                            lines[i].kind,
-                            x_idea_git::DiffLineKind::Removed | x_idea_git::DiffLineKind::Added
-                        )
-                    {
-                        match lines[i].kind {
-                            x_idea_git::DiffLineKind::Removed => {
-                                removed.push(SideBySideCell {
-                                    line: lines[i].old_line,
-                                    text: lines[i].text.clone(),
-                                    kind: x_idea_git::DiffLineKind::Removed,
-                                });
-                            }
-                            x_idea_git::DiffLineKind::Added => {
-                                added.push(SideBySideCell {
-                                    line: lines[i].new_line,
-                                    text: lines[i].text.clone(),
-                                    kind: x_idea_git::DiffLineKind::Added,
-                                });
-                            }
-                            _ => {}
-                        }
-                        i += 1;
-                    }
-                    let count = removed.len().max(added.len());
-                    for idx in 0..count {
-                        rows.push(SideBySideRow::Line {
-                            left: removed.get(idx).cloned(),
-                            right: added.get(idx).cloned(),
-                            change_block: Some(block_id),
-                        });
-                    }
-                }
-            }
-        }
-    }
-    rows
-}
-
-fn render_git_side_by_side_diff(
-    hunks: &[x_idea_git::DiffHunk],
-    truncated: bool,
-    active_diff_index: usize,
-    theme: WorkbenchTheme,
-) -> AnyElement {
-    let mut elements = Vec::new();
-    if truncated {
-        elements.push(
-            div()
-                .px_3()
-                .py_1()
-                .bg(rgb(theme.raised))
-                .text_color(rgb(theme.warning))
-                .child("Diff 过大，已截断显示")
-                .into_any_element(),
-        );
-    }
-    for row in build_side_by_side_rows(hunks) {
-        match row {
-            SideBySideRow::HunkHeader(header) => {
-                elements.push(
-                    div()
-                        .flex()
-                        .items_center()
-                        .h(px(22.))
-                        .px_2()
-                        .bg(rgb(theme.raised))
-                        .border_t_1()
-                        .border_b_1()
-                        .border_color(rgb(theme.border))
-                        .text_size(px(11.))
-                        .text_color(rgb(theme.muted))
-                        .child(header)
-                        .into_any_element(),
-                );
-            }
-            SideBySideRow::Meta(text) => {
-                elements.push(
-                    div()
-                        .flex()
-                        .items_center()
-                        .h(px(20.))
-                        .px_3()
-                        .bg(rgb(theme.raised))
-                        .text_size(px(11.))
-                        .text_color(rgb(theme.muted))
-                        .child(text)
-                        .into_any_element(),
-                );
-            }
-            SideBySideRow::Line {
-                left,
-                right,
-                change_block,
-            } => {
-                let is_active = change_block == Some(active_diff_index);
-                let (left_bg, left_fg, left_num, left_text) = match left {
-                    Some(cell) => {
-                        let (bg, fg) = match cell.kind {
-                            x_idea_git::DiffLineKind::Removed => {
-                                (Some(theme.diff_removed_bg), theme.diff_removed_text)
-                            }
-                            _ => (None, theme.text),
-                        };
-                        (
-                            bg,
-                            fg,
-                            cell.line.map(|n| n.to_string()).unwrap_or_default(),
-                            cell.text,
-                        )
-                    }
-                    None => (
-                        Some(theme.raised),
-                        theme.muted,
-                        String::new(),
-                        String::new(),
-                    ),
-                };
-                let (right_bg, right_fg, right_num, right_text) = match right {
-                    Some(cell) => {
-                        let (bg, fg) = match cell.kind {
-                            x_idea_git::DiffLineKind::Added => {
-                                (Some(theme.diff_added_bg), theme.diff_added_text)
-                            }
-                            _ => (None, theme.text),
-                        };
-                        (
-                            bg,
-                            fg,
-                            cell.line.map(|n| n.to_string()).unwrap_or_default(),
-                            cell.text,
-                        )
-                    }
-                    None => (
-                        Some(theme.raised),
-                        theme.muted,
-                        String::new(),
-                        String::new(),
-                    ),
-                };
-                elements.push(
-                    div()
-                        .flex()
-                        .items_stretch()
-                        .min_h(px(21.))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .items_center()
-                                .px_2()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .when_some(left_bg, |pane, bg| pane.bg(rgb(bg)))
-                                .text_color(rgb(left_fg))
-                                .child(left_text),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .w(px(77.))
-                                .flex_none()
-                                .bg(rgb(if is_active {
-                                    theme.accent_soft
-                                } else {
-                                    theme.background
-                                }))
-                                .border_l_1()
-                                .border_r_1()
-                                .border_color(rgb(if is_active {
-                                    theme.accent
-                                } else {
-                                    theme.border
-                                }))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .justify_end()
-                                        .w(px(38.))
-                                        .pr_2()
-                                        .text_size(px(11.))
-                                        .text_color(rgb(if is_active {
-                                            theme.accent
-                                        } else {
-                                            theme.muted
-                                        }))
-                                        .child(left_num),
-                                )
-                                .child(div().w(px(1.)).h_full().bg(rgb(theme.border)))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .justify_end()
-                                        .w(px(38.))
-                                        .pr_2()
-                                        .text_size(px(11.))
-                                        .text_color(rgb(if is_active {
-                                            theme.accent
-                                        } else {
-                                            theme.muted
-                                        }))
-                                        .child(right_num),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .items_center()
-                                .px_2()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .when_some(right_bg, |pane, bg| pane.bg(rgb(bg)))
-                                .text_color(rgb(right_fg))
-                                .child(right_text),
-                        )
-                        .into_any_element(),
-                );
-            }
-        }
-    }
+fn diff_menu_disabled_row(label: &'static str, theme: WorkbenchTheme) -> Div {
     div()
-        .id("git-diff-side-by-side-scroll")
         .flex()
-        .flex_col()
-        .flex_1()
-        .min_h(px(0.))
-        .overflow_scroll()
-        .font_family("Menlo")
+        .items_center()
+        .h(px(26.))
+        .px_3()
         .text_size(px(12.))
-        .children(elements)
-        .into_any_element()
+        .text_color(rgb(theme.disabled))
+        .child(label)
 }
 
-fn render_git_text_diff(
-    hunks: &[x_idea_git::DiffHunk],
-    truncated: bool,
-    active_diff_index: usize,
+fn log_filter_pill(
+    id: &'static str,
+    label: String,
+    active: bool,
     theme: WorkbenchTheme,
-) -> AnyElement {
-    let mut rows = Vec::new();
-    let mut block_index = 0usize;
-    if truncated {
-        rows.push(
-            div()
-                .px_3()
-                .py_1()
-                .bg(rgb(theme.raised))
-                .text_color(rgb(theme.warning))
-                .child("Diff 过大，已截断显示")
-                .into_any_element(),
-        );
-    }
-    for hunk in hunks {
-        rows.push(
-            div()
-                .flex()
-                .items_center()
-                .h(px(24.))
-                .px_2()
-                .bg(rgb(theme.raised))
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_1()
+        .h(px(22.))
+        .px_2()
+        .rounded_sm()
+        .text_size(px(11.5))
+        .cursor_pointer()
+        .when(active, |pill| {
+            pill.bg(rgb(theme.accent_soft))
+                .border_1()
+                .border_color(rgb(theme.selected_border))
                 .text_color(rgb(theme.accent))
-                .child(format!(
-                    "@@ -{},{} +{},{} @@",
-                    hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
-                ))
-                .into_any_element(),
-        );
-        let mut in_change = false;
-        let mut current_block = None;
-        for line in &hunk.lines {
-            match line.kind {
-                x_idea_git::DiffLineKind::Added | x_idea_git::DiffLineKind::Removed => {
-                    if !in_change {
-                        current_block = Some(block_index);
-                        block_index += 1;
-                        in_change = true;
-                    }
-                }
-                _ => {
-                    in_change = false;
-                    current_block = None;
-                }
-            }
-            let is_active = current_block == Some(active_diff_index);
-            let (background, foreground, marker) = match &line.kind {
-                x_idea_git::DiffLineKind::Context => (None, theme.text, " "),
-                x_idea_git::DiffLineKind::Added => {
-                    (Some(theme.diff_added_bg), theme.diff_added_text, "+")
-                }
-                x_idea_git::DiffLineKind::Removed => {
-                    (Some(theme.diff_removed_bg), theme.diff_removed_text, "-")
-                }
-                x_idea_git::DiffLineKind::Meta => (None, theme.muted, ""),
-            };
-            let old_line = line
-                .old_line
-                .map(|number| number.to_string())
-                .unwrap_or_default();
-            let new_line = line
-                .new_line
-                .map(|number| number.to_string())
-                .unwrap_or_default();
-            rows.push(
-                div()
-                    .flex()
-                    .items_start()
-                    .min_h(px(22.))
-                    .when(is_active, |row| {
-                        row.border_l_2().border_color(rgb(theme.accent))
-                    })
-                    .when_some(background, |row, background| row.bg(rgb(background)))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .w(px(44.))
-                            .flex_none()
-                            .pr_2()
-                            .text_color(rgb(theme.muted))
-                            .child(old_line),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .w(px(44.))
-                            .flex_none()
-                            .pr_2()
-                            .text_color(rgb(theme.muted))
-                            .child(new_line),
-                    )
-                    .child(
-                        div()
-                            .w(px(18.))
-                            .flex_none()
-                            .text_color(rgb(foreground))
-                            .child(marker),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .whitespace_nowrap()
-                            .text_color(rgb(foreground))
-                            .child(line.text.clone()),
-                    )
-                    .into_any_element(),
-            );
+        })
+        .when(!active, |pill| pill.text_color(rgb(theme.text_dim)))
+        .hover(move |pill| pill.bg(rgb(theme.hover)))
+        .child(label)
+        .child(Icon::new(IconName::ChevronDown).xsmall())
+        .on_click(on_click)
+}
+
+fn render_log_ref_badge(badge: &DisplayRefBadge, theme: WorkbenchTheme) -> AnyElement {
+    let (bg, fg) = if badge.is_head {
+        (theme.accent_soft, theme.accent)
+    } else if badge.combined_remote {
+        (theme.diff_added_bg, theme.diff_added_text)
+    } else {
+        match badge.kind {
+            x_idea_git::LogRefKind::Local => (theme.diff_added_bg, theme.diff_added_text),
+            x_idea_git::LogRefKind::Remote => (theme.raised, theme.yaml),
+            x_idea_git::LogRefKind::Tag => (theme.raised, theme.warning),
         }
-    }
+    };
     div()
-        .id("git-diff-scroll")
         .flex()
-        .flex_col()
-        .flex_1()
-        .min_h(px(0.))
-        .overflow_scroll()
-        .font_family("Menlo")
-        .text_size(px(12.))
-        .children(rows)
+        .items_center()
+        .gap_1()
+        .h(px(18.))
+        .px(px(6.))
+        .rounded(px(4.))
+        .bg(rgb(bg))
+        .text_size(px(10.5))
+        .text_color(rgb(fg))
+        .child(badge.label.clone())
         .into_any_element()
 }
 
@@ -6195,10 +8170,12 @@ fn branch_label(result: Result<x_idea_git::Head, x_idea_git::Error>) -> Option<S
 #[cfg(test)]
 mod git_panel_tests {
     use super::{
-        GitDiffMode, GitDiffView, GitPanelState, GitSelection, SideBySideRow,
-        build_side_by_side_rows, count_diff_changes, file_breadcrumb, filter_visible_git_entries,
+        GitDiffView, GitPanelState, GitSelection, file_breadcrumb, filter_visible_git_entries,
         git_diff_base_label, git_group_label, git_group_order, git_selection_for,
-        git_side_by_side_headers, same_git_metadata, step_diff_index,
+        git_side_by_side_headers, same_git_metadata,
+    };
+    use crate::diff_window::{
+        GitDiffMode, SideBySideRow, build_side_by_side_rows, count_diff_changes, step_diff_index,
     };
     use std::path::{Path, PathBuf};
 

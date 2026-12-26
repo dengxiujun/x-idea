@@ -2,10 +2,17 @@
 //! project-settings exclude operation.
 //! Synchronous APIs must be called from a background executor, never the UI thread.
 mod diff;
+mod log;
 mod settings;
 mod status;
 pub use diff::{
     Diff, DiffBase, DiffHunk, DiffLine, DiffLineKind, DiffSnapshot, diff, diff_with_original,
+};
+pub use log::{
+    CommitDetails, CommitFileChange, CommitSummary, DEFAULT_LOG_PAGE_SIZE, GraphEdge, GraphRow,
+    LogCursor, LogDateFilter, LogPage, LogQuery, LogRef, LogRefKind, LogRefScope, LogRefsSnapshot,
+    RefDecoration, commit_branches, commit_details, commit_file_diff, compute_commit_graph,
+    log_page, log_refs,
 };
 pub use settings::{ExcludeOutcome, GitSettingsError, ensure_project_settings_excluded};
 pub use status::{ChangeKind, StatusEntry, StatusGroup, StatusSnapshot, status};

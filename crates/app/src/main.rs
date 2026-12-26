@@ -1,4 +1,6 @@
+mod diff_window;
 mod file_icons;
+mod git_log;
 mod layout;
 mod menus;
 mod preview_tabs;

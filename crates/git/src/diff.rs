@@ -157,7 +157,7 @@ fn worktree_fingerprint(path: &Path) -> Result<Option<[u8; 32]>, Error> {
 
 /// Run Git with `--literal-pathspecs` and the path after `--`, so a path is never
 /// interpreted as an option or as pathspec magic.
-fn run_git_paths(
+pub(crate) fn run_git_paths(
     worktree: &Path,
     args: &[&str],
     paths: &[&Path],
@@ -245,7 +245,7 @@ fn base_tree(worktree: &Path, head: &Head) -> Result<String, Error> {
 }
 
 /// Object id of the empty tree. `hash-object` without `-w` never writes an object.
-fn empty_tree(worktree: &Path) -> Result<String, Error> {
+pub(crate) fn empty_tree(worktree: &Path) -> Result<String, Error> {
     let (ok, bytes) = git_os(
         worktree,
         &[
@@ -514,7 +514,7 @@ fn parse_range(bytes: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
-fn parse_diff(bytes: &[u8]) -> Result<Diff, Error> {
+pub(crate) fn parse_diff(bytes: &[u8]) -> Result<Diff, Error> {
     let mut hunks: Vec<DiffHunk> = Vec::new();
     let mut current: Option<DiffHunk> = None;
     let mut old_line = 0u32;
