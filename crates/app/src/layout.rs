@@ -2,6 +2,9 @@ pub const PROJECT_WIDTH_MIN: u16 = 220;
 pub const PROJECT_WIDTH_MAX: u16 = 600;
 pub const BOTTOM_HEIGHT_MIN: u16 = 100;
 pub const BOTTOM_HEIGHT_MAX: u16 = 480;
+pub const GIT_CHANGES_WIDTH_DEFAULT: u16 = 300;
+pub const GIT_CHANGES_WIDTH_MIN: u16 = 180;
+pub const GIT_CHANGES_WIDTH_MAX: u16 = 700;
 pub const SETTINGS_DIALOG_DEFAULT_WIDTH: f32 = 830.;
 pub const SETTINGS_DIALOG_DEFAULT_HEIGHT: f32 = 620.;
 pub const SETTINGS_DIALOG_MIN_WIDTH: f32 = 640.;
@@ -14,6 +17,10 @@ pub fn clamp_project_width(value: u16) -> u16 {
 
 pub fn clamp_bottom_height(value: u16) -> u16 {
     value.clamp(BOTTOM_HEIGHT_MIN, BOTTOM_HEIGHT_MAX)
+}
+
+pub fn clamp_git_changes_width(value: u16) -> u16 {
+    value.clamp(GIT_CHANGES_WIDTH_MIN, GIT_CHANGES_WIDTH_MAX)
 }
 
 pub fn clamp_settings_dialog_size(
@@ -71,6 +78,13 @@ mod tests {
         assert_eq!(clamp_bottom_height(0), BOTTOM_HEIGHT_MIN);
         assert_eq!(clamp_bottom_height(180), 180);
         assert_eq!(clamp_bottom_height(u16::MAX), BOTTOM_HEIGHT_MAX);
+    }
+
+    #[test]
+    fn git_changes_width_stays_in_supported_range() {
+        assert_eq!(clamp_git_changes_width(0), GIT_CHANGES_WIDTH_MIN);
+        assert_eq!(clamp_git_changes_width(300), 300);
+        assert_eq!(clamp_git_changes_width(u16::MAX), GIT_CHANGES_WIDTH_MAX);
     }
 
     #[test]

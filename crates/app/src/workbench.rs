@@ -1,7 +1,8 @@
 use crate::file_icons::{FileIconKind, classify_file_icon};
 use crate::layout::{
-    BOTTOM_HEIGHT_MAX, BOTTOM_HEIGHT_MIN, PROJECT_WIDTH_MAX, PROJECT_WIDTH_MIN,
-    SETTINGS_DIALOG_DEFAULT_HEIGHT, SETTINGS_DIALOG_DEFAULT_WIDTH, clamp_bottom_height,
+    BOTTOM_HEIGHT_MAX, BOTTOM_HEIGHT_MIN, GIT_CHANGES_WIDTH_DEFAULT, GIT_CHANGES_WIDTH_MAX,
+    GIT_CHANGES_WIDTH_MIN, PROJECT_WIDTH_MAX, PROJECT_WIDTH_MIN, SETTINGS_DIALOG_DEFAULT_HEIGHT,
+    SETTINGS_DIALOG_DEFAULT_WIDTH, clamp_bottom_height, clamp_git_changes_width,
     clamp_project_width, clamp_settings_dialog_size, resize_centered_settings_dialog,
 };
 use crate::preview_tabs::PreviewTabs;
@@ -221,6 +222,29 @@ enum GitDiffView {
     Error(String),
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum GitDiffMode {
+    #[default]
+    SideBySide,
+    Unified,
+}
+
+impl GitDiffMode {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::SideBySide => "Side-by-side viewer",
+            Self::Unified => "Unified viewer",
+        }
+    }
+
+    const fn toggled(self) -> Self {
+        match self {
+            Self::SideBySide => Self::Unified,
+            Self::Unified => Self::SideBySide,
+        }
+    }
+}
+
 struct GitPanelState {
     epoch: u64,
     status_request: u64,
@@ -232,6 +256,11 @@ struct GitPanelState {
     diff: GitDiffView,
     refresh_diff_requested: bool,
     collapsed_groups: [bool; 4],
+    changes_width: u16,
+    show_diff_preview: bool,
+    diff_mode: GitDiffMode,
+    active_diff_index: usize,
+    log_hint_visible: bool,
 }
 
 impl Default for GitPanelState {
@@ -247,6 +276,11 @@ impl Default for GitPanelState {
             diff: GitDiffView::Empty,
             refresh_diff_requested: false,
             collapsed_groups: [false; 4],
+            changes_width: GIT_CHANGES_WIDTH_DEFAULT,
+            show_diff_preview: true,
+            diff_mode: GitDiffMode::SideBySide,
+            active_diff_index: 0,
+            log_hint_visible: false,
         }
     }
 }
@@ -265,6 +299,7 @@ impl GitPanelState {
         self.diff_request = self.diff_request.wrapping_add(1);
         self.diff_in_flight = false;
         self.diff = GitDiffView::Empty;
+        self.active_diff_index = 0;
     }
 }
 
@@ -1155,6 +1190,62 @@ impl Workbench {
         cx.notify();
     }
 
+    fn expand_all_git_groups(&mut self, cx: &mut Context<Self>) {
+        self.git_panel.collapsed_groups = [false; 4];
+        cx.notify();
+    }
+
+    fn collapse_all_git_groups(&mut self, cx: &mut Context<Self>) {
+        self.git_panel.collapsed_groups = [true; 4];
+        cx.notify();
+    }
+
+    fn toggle_git_diff_preview(&mut self, cx: &mut Context<Self>) {
+        self.git_panel.show_diff_preview = !self.git_panel.show_diff_preview;
+        cx.notify();
+    }
+
+    fn toggle_git_diff_mode(&mut self, cx: &mut Context<Self>) {
+        self.git_panel.diff_mode = self.git_panel.diff_mode.toggled();
+        cx.notify();
+    }
+
+    fn step_git_diff(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let count = match &self.git_panel.diff {
+            GitDiffView::Ready(diff) => match &diff.result {
+                x_idea_git::Diff::Text { hunks, .. } => count_diff_changes(hunks),
+                _ => 0,
+            },
+            _ => 0,
+        };
+        if count == 0 {
+            self.git_panel.active_diff_index = 0;
+            return;
+        }
+        self.git_panel.active_diff_index =
+            step_diff_index(self.git_panel.active_diff_index, count, delta);
+        cx.notify();
+    }
+
+    fn show_git_log_unavailable(&mut self, cx: &mut Context<Self>) {
+        self.git_panel.log_hint_visible = true;
+        self.status = "Git Log 尚未提供".to_owned();
+        cx.notify();
+    }
+
+    fn clear_git_log_hint(&mut self, cx: &mut Context<Self>) {
+        if self.git_panel.log_hint_visible {
+            self.git_panel.log_hint_visible = false;
+            cx.notify();
+        }
+    }
+
+    fn close_bottom_tool(&mut self, cx: &mut Context<Self>) {
+        if self.bottom_tool.take().is_some() {
+            cx.notify();
+        }
+    }
+
     fn select_git_selection(&mut self, selection: GitSelection, cx: &mut Context<Self>) {
         if self.git_panel.selected.as_ref() == Some(&selection) {
             return;
@@ -1162,6 +1253,7 @@ impl Workbench {
         self.git_panel.selected = Some(selection.clone());
         self.git_panel.diff_request = self.git_panel.diff_request.wrapping_add(1);
         self.git_panel.diff_in_flight = false;
+        self.git_panel.active_diff_index = 0;
         if selection.group == x_idea_git::StatusGroup::Conflict {
             self.git_panel.diff =
                 GitDiffView::Unavailable("冲突项暂不显示文本 Diff；请先解决冲突".to_owned());
@@ -1234,6 +1326,15 @@ impl Workbench {
                             _ => false,
                         };
                         if state_matches {
+                            let diff_count = match &diff.result {
+                                x_idea_git::Diff::Text { hunks, .. } => count_diff_changes(hunks),
+                                _ => 0,
+                            };
+                            if diff_count == 0 {
+                                workbench.git_panel.active_diff_index = 0;
+                            } else if workbench.git_panel.active_diff_index >= diff_count {
+                                workbench.git_panel.active_diff_index = diff_count - 1;
+                            }
                             workbench.git_panel.diff = GitDiffView::Ready(Box::new(diff));
                         } else {
                             workbench.git_panel.diff = GitDiffView::Stale;
@@ -3772,18 +3873,51 @@ impl Workbench {
             return self.render_git_panel(theme, cx);
         }
         let label = self.bottom_tool.map(BottomTool::label).unwrap_or_default();
+        let header = div()
+            .flex()
+            .items_center()
+            .h(px(32.))
+            .flex_none()
+            .bg(rgb(theme.background))
+            .border_b_1()
+            .border_color(rgb(theme.border))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h_full()
+                    .px_3()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(label),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .pr_2()
+                    .child(git_disabled_small_icon(IconName::EllipsisVertical, theme))
+                    .child(
+                        git_small_icon_button("bottom-tool-hide", IconName::Minus, false, theme)
+                            .on_click(cx.listener(|this, _, _, cx| this.close_bottom_tool(cx))),
+                    ),
+            );
         div()
             .flex()
             .flex_col()
             .size_full()
-            .gap_2()
-            .p_3()
             .bg(rgb(theme.background))
             .border_t_1()
             .border_color(rgb(theme.border))
-            .child(label)
+            .child(header)
             .child(
                 div()
+                    .flex()
+                    .flex_1()
+                    .p_3()
+                    .text_size(px(12.5))
                     .text_color(rgb(theme.muted))
                     .child(format!("{label} 工具窗口尚未实现。")),
             )
@@ -3794,7 +3928,7 @@ impl Workbench {
         let header = div()
             .flex()
             .items_center()
-            .h(px(34.))
+            .h(px(32.))
             .flex_none()
             .bg(rgb(theme.background))
             .border_b_1()
@@ -3803,53 +3937,110 @@ impl Workbench {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
                     .h_full()
                     .px_3()
+                    .text_size(px(12.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Git"),
             )
             .child(
                 div()
+                    .id("git-tab-local-changes")
                     .flex()
                     .items_center()
                     .h_full()
                     .px_3()
                     .text_size(px(12.5))
+                    .text_color(rgb(theme.text))
                     .border_b_2()
                     .border_color(rgb(theme.accent))
-                    .child("Local Changes"),
+                    .cursor_pointer()
+                    .child("Local Changes")
+                    .on_click(cx.listener(|this, _, _, cx| this.clear_git_log_hint(cx))),
             )
             .child(
                 div()
+                    .id("git-tab-log")
                     .flex()
                     .items_center()
                     .h_full()
                     .px_3()
                     .text_size(px(12.5))
                     .text_color(rgb(theme.disabled))
-                    .child("Log · 尚未提供"),
+                    .hover(move |tab| tab.bg(rgb(theme.hover)))
+                    .cursor_pointer()
+                    .child("Log")
+                    .on_click(cx.listener(|this, _, _, cx| this.show_git_log_unavailable(cx))),
             )
+            .when(self.git_panel.log_hint_visible, |bar| {
+                bar.child(
+                    div()
+                        .ml_1()
+                        .px_2()
+                        .py(px(2.))
+                        .rounded_sm()
+                        .bg(rgb(theme.raised))
+                        .text_size(px(11.))
+                        .text_color(rgb(theme.muted))
+                        .child("Git Log 尚未提供"),
+                )
+            })
             .child(div().flex_1())
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
                     .pr_2()
+                    .child(git_disabled_small_icon(IconName::EllipsisVertical, theme))
                     .child(
-                        action_button("git-refresh", "刷新", theme).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.request_git_status(true, cx);
-                                cx.notify();
-                            },
-                        )),
+                        git_small_icon_button("git-panel-hide", IconName::Minus, false, theme)
+                            .on_click(cx.listener(|this, _, _, cx| this.close_bottom_tool(cx))),
                     ),
             );
+        let workbench = cx.entity();
+        let changes_width = clamp_git_changes_width(self.git_panel.changes_width);
+        let main_area: AnyElement = if self.git_panel.show_diff_preview {
+            gpui_kit::base::h_resizable("git-local-changes-split")
+                .on_resize(move |state, _, cx| {
+                    let Some(width) = state.read(cx).sizes().first().copied() else {
+                        return;
+                    };
+                    let width = clamp_git_changes_width(u32::from(width) as u16);
+                    workbench.update(cx, |workbench, _| {
+                        workbench.git_panel.changes_width = width;
+                    });
+                })
+                .child(
+                    gpui_kit::base::resizable_panel()
+                        .size(px(changes_width as f32))
+                        .size_range(
+                            px(GIT_CHANGES_WIDTH_MIN as f32)..px(GIT_CHANGES_WIDTH_MAX as f32),
+                        )
+                        .fixed()
+                        .flex_none()
+                        .child(self.render_git_changes(theme, cx)),
+                )
+                .child(gpui_kit::base::resizable_panel().child(self.render_git_diff(theme, cx)))
+                .into_any_element()
+        } else {
+            self.render_git_changes(theme, cx)
+        };
         let body = div()
             .flex()
             .flex_1()
             .min_h(px(0.))
             .overflow_hidden()
-            .child(self.render_git_changes(theme, cx))
-            .child(self.render_git_diff(theme));
+            .child(self.render_git_toolbar(theme, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .min_h(px(0.))
+                    .overflow_hidden()
+                    .child(main_area),
+            );
         div()
             .flex()
             .flex_col()
@@ -3859,6 +4050,55 @@ impl Workbench {
             .border_color(rgb(theme.border))
             .child(header)
             .child(body)
+            .into_any_element()
+    }
+
+    fn render_git_toolbar(&self, theme: WorkbenchTheme, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(2.))
+            .w(px(32.))
+            .flex_none()
+            .py_1()
+            .bg(rgb(theme.background))
+            .border_r_1()
+            .border_color(rgb(theme.border))
+            .child(
+                git_small_icon_button("git-refresh", IconName::RefreshCw, false, theme).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.git_panel.log_hint_visible = false;
+                        this.request_git_status(true, cx);
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(git_disabled_small_icon(
+                IconName::GitCommitHorizontal,
+                theme,
+            ))
+            .child(git_disabled_small_icon(IconName::Undo2, theme))
+            .child(git_disabled_small_icon(IconName::Archive, theme))
+            .child(git_disabled_small_icon(IconName::Eye, theme))
+            .child(git_disabled_small_icon(IconName::Layers, theme))
+            .child(
+                git_small_icon_button("git-expand-all", IconName::ChevronsUpDown, false, theme)
+                    .on_click(cx.listener(|this, _, _, cx| this.expand_all_git_groups(cx))),
+            )
+            .child(
+                git_small_icon_button("git-collapse-all", IconName::ChevronsDownUp, false, theme)
+                    .on_click(cx.listener(|this, _, _, cx| this.collapse_all_git_groups(cx))),
+            )
+            .child(
+                git_small_icon_button(
+                    "git-toggle-diff-preview",
+                    IconName::PanelRight,
+                    self.git_panel.show_diff_preview,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_git_diff_preview(cx))),
+            )
             .into_any_element()
     }
 
@@ -3895,19 +4135,39 @@ impl Workbench {
                             .id(format!("git-group-{}", git_group_index(group)))
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .h(px(28.))
+                            .gap_1()
+                            .h(px(26.))
                             .px_2()
                             .rounded_sm()
                             .cursor_pointer()
                             .hover(move |row| row.bg(rgb(theme.hover)))
-                            .font_weight(FontWeight::SEMIBOLD)
                             .text_size(px(12.))
-                            .child(if collapsed { "›" } else { "⌄" })
-                            .child(git_group_label(group))
                             .child(
                                 div()
-                                    .ml_auto()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(14.))
+                                    .text_color(rgb(theme.muted))
+                                    .child(
+                                        Icon::new(if collapsed {
+                                            IconName::ChevronRight
+                                        } else {
+                                            IconName::ChevronDown
+                                        })
+                                        .xsmall(),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme.text))
+                                    .child(git_group_label(group)),
+                            )
+                            .child(
+                                div()
+                                    .ml_1()
+                                    .text_size(px(11.5))
                                     .text_color(rgb(theme.muted))
                                     .child(format!("{} 项", group_entries.len())),
                             )
@@ -3922,33 +4182,33 @@ impl Workbench {
                     for (index, entry) in group_entries {
                         let selection = git_selection_for(entry);
                         let selected = self.git_panel.selected.as_ref() == Some(&selection);
-                        let change_letter = git_change_letter(&entry.change);
-                        let change_color = git_change_color(entry, theme);
-                        let display = git_entry_display(entry);
-                        let (name, location) = display;
+                        let name_color = git_entry_text_color(entry, theme);
+                        let (name, location) = git_entry_display(entry);
                         let rename_from = entry.orig_path.as_deref().map(git_relative_label);
                         let submodule = entry.is_submodule;
+                        let icon_kind = classify_file_icon(
+                            &entry.path,
+                            if submodule {
+                                NodeKind::Directory
+                            } else {
+                                NodeKind::File
+                            },
+                        );
                         let row = div()
                             .id(format!("git-change-{index}"))
                             .flex()
                             .items_center()
                             .gap_2()
-                            .h(px(26.))
-                            .px_2()
+                            .h(px(24.))
+                            .pl(px(22.))
+                            .pr_2()
                             .rounded_sm()
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .cursor_pointer()
                             .when(selected, |row| row.bg(rgb(theme.selected)))
                             .hover(move |row| row.bg(rgb(theme.hover)))
-                            .child(
-                                div()
-                                    .w(px(14.))
-                                    .text_center()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(change_color))
-                                    .child(change_letter),
-                            )
+                            .child(file_icon_badge(icon_kind, false, theme))
                             .child(
                                 div()
                                     .flex()
@@ -3965,19 +4225,22 @@ impl Workbench {
                                             .whitespace_nowrap()
                                             .text_ellipsis()
                                             .text_size(px(12.5))
+                                            .text_color(rgb(name_color))
                                             .child(name),
                                     )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .text_size(px(11.))
-                                            .text_color(rgb(theme.muted))
-                                            .child(location),
-                                    ),
+                                    .when(!location.is_empty(), |inner| {
+                                        inner.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(11.))
+                                                .text_color(rgb(theme.muted))
+                                                .child(location),
+                                        )
+                                    }),
                             )
                             .when_some(rename_from, |row, original| {
                                 row.child(
@@ -4012,98 +4275,219 @@ impl Workbench {
                     .flex()
                     .flex_col()
                     .flex_1()
+                    .min_h(px(0.))
+                    .py_1()
                     .overflow_scroll()
                     .children(rows)
                     .into_any_element()
             }
         };
-        let commit_disabled = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .p_2()
-            .border_t_1()
-            .border_color(rgb(theme.border))
-            .child(
-                div()
-                    .h(px(32.))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(rgb(theme.border))
-                    .bg(rgb(theme.raised))
-                    .text_color(rgb(theme.disabled))
-                    .child("提交说明（尚未提供）"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_color(rgb(theme.muted))
-                            .text_size(px(11.))
-                            .child("须先通过隔离提交安全验证"),
-                    )
-                    .child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(rgb(theme.border))
-                            .bg(rgb(theme.raised))
-                            .text_color(rgb(theme.disabled))
-                            .text_size(px(11.))
-                            .child("提交（尚未提供）"),
-                    ),
-            );
         div()
             .flex()
             .flex_col()
-            .w(px(360.))
-            .flex_none()
+            .size_full()
+            .min_w(px(0.))
             .min_h(px(0.))
+            .overflow_hidden()
+            .bg(rgb(theme.background))
             .border_r_1()
             .border_color(rgb(theme.border))
             .child(list)
-            .child(commit_disabled)
             .into_any_element()
     }
 
-    fn render_git_diff(&self, theme: WorkbenchTheme) -> AnyElement {
+    fn render_git_diff(&self, theme: WorkbenchTheme, cx: &mut Context<Self>) -> AnyElement {
         let selection = self.git_panel.selected.clone();
-        let header =
-            div()
+        let diff_mode = self.git_panel.diff_mode;
+        let active_diff_index = self.git_panel.active_diff_index;
+        let diff_count = match &self.git_panel.diff {
+            GitDiffView::Ready(diff) => match &diff.result {
+                x_idea_git::Diff::Text { hunks, .. } => count_diff_changes(hunks),
+                _ => 0,
+            },
+            _ => 0,
+        };
+        let can_step = diff_count > 1;
+        let diff_counter = match &self.git_panel.diff {
+            GitDiffView::Ready(diff) if matches!(diff.result, x_idea_git::Diff::Text { .. }) => {
+                if diff_count == 0 {
+                    Some("无差异".to_owned())
+                } else if diff_count == 1 {
+                    Some("1 处差异".to_owned())
+                } else {
+                    Some(format!(
+                        "{}/{} 处差异",
+                        active_diff_index.min(diff_count - 1) + 1,
+                        diff_count
+                    ))
+                }
+            }
+            _ => None,
+        };
+
+        let toolbar = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .h(px(30.))
+            .flex_none()
+            .px_2()
+            .bg(rgb(theme.background))
+            .border_b_1()
+            .border_color(rgb(theme.border))
+            .child(if can_step {
+                git_small_icon_button("git-diff-prev", IconName::ArrowUp, false, theme)
+                    .on_click(cx.listener(|this, _, _, cx| this.step_git_diff(-1, cx)))
+                    .into_any_element()
+            } else {
+                git_disabled_small_icon(IconName::ArrowUp, theme).into_any_element()
+            })
+            .child(if can_step {
+                git_small_icon_button("git-diff-next", IconName::ArrowDown, false, theme)
+                    .on_click(cx.listener(|this, _, _, cx| this.step_git_diff(1, cx)))
+                    .into_any_element()
+            } else {
+                git_disabled_small_icon(IconName::ArrowDown, theme).into_any_element()
+            })
+            .child(div().w(px(1.)).h(px(14.)).mx_1().bg(rgb(theme.border)))
+            .child(
+                div()
+                    .id("git-diff-mode-toggle")
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .h(px(22.))
+                    .px_2()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(theme.border_strong))
+                    .bg(rgb(theme.raised))
+                    .text_size(px(11.5))
+                    .text_color(rgb(theme.text_dim))
+                    .hover(move |btn| btn.bg(rgb(theme.hover)))
+                    .cursor_pointer()
+                    .child(diff_mode.label())
+                    .child(Icon::new(IconName::ChevronDown).xsmall())
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_git_diff_mode(cx))),
+            )
+            .child(git_diff_disabled_pill("Do not ignore", theme))
+            .child(git_diff_disabled_pill("Highlight words", theme))
+            .child(div().w(px(1.)).h(px(14.)).mx_1().bg(rgb(theme.border)))
+            .child(git_disabled_small_icon(IconName::Settings, theme))
+            .child(git_disabled_small_icon(IconName::CircleQuestionMark, theme))
+            .child(div().flex_1())
+            .when_some(diff_counter, |bar, text| {
+                bar.child(
+                    div()
+                        .pr_1()
+                        .text_size(px(11.5))
+                        .text_color(rgb(theme.muted))
+                        .child(text),
+                )
+            });
+
+        let head = match &self.git_panel.diff {
+            GitDiffView::Ready(diff) => Some(&diff.id.head),
+            _ => match &self.git_panel.status {
+                GitStatusView::Ready(status) => Some(&status.id.head),
+                _ => None,
+            },
+        };
+        let revision_header = selection.as_ref().map(|selection| match diff_mode {
+            GitDiffMode::SideBySide => {
+                let (left_title, right_title) = git_side_by_side_headers(selection, head);
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(26.))
+                    .flex_none()
+                    .bg(rgb(theme.background))
+                    .border_b_1()
+                    .border_color(rgb(theme.border))
+                    .text_size(px(11.5))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_color(rgb(theme.text_dim))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(rgb(theme.muted))
+                                    .child(Icon::new(IconName::Lock).xsmall()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(left_title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(77.))
+                            .h_full()
+                            .flex_none()
+                            .border_l_1()
+                            .border_r_1()
+                            .border_color(rgb(theme.border)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .items_center()
+                            .px_2()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_color(rgb(theme.text_dim))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(right_title),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            GitDiffMode::Unified => div()
                 .flex()
                 .items_center()
                 .gap_2()
-                .h(px(32.))
+                .h(px(26.))
                 .flex_none()
                 .px_3()
+                .bg(rgb(theme.background))
                 .border_b_1()
                 .border_color(rgb(theme.border))
+                .text_size(px(11.5))
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(match &selection {
-                            Some(selection) => git_relative_label(&selection.path),
-                            None => "Diff".to_owned(),
-                        }),
+                        .text_color(rgb(theme.text))
+                        .child(git_relative_label(&selection.path)),
                 )
-                .when_some(selection.as_ref(), |header, selection| {
-                    header.child(div().text_color(rgb(theme.muted)).text_size(px(12.)).child(
-                        format!(
-                            "{} · {}",
-                            git_group_label(selection.group),
-                            git_diff_base_label(selection.base)
-                        ),
-                    ))
-                });
+                .child(div().text_color(rgb(theme.muted)).child(format!(
+                    "{} · {}",
+                    git_group_label(selection.group),
+                    git_diff_base_label(selection.base)
+                )))
+                .into_any_element(),
+        });
+
         let content = match &self.git_panel.diff {
             GitDiffView::Empty => git_panel_message("选择左侧改动以查看 Diff", theme.muted),
             GitDiffView::Loading => git_panel_message("正在读取 Diff…", theme.muted),
@@ -4123,66 +4507,28 @@ impl Workbench {
                 x_idea_git::Diff::Unavailable { reason } => {
                     git_panel_message(reason.clone(), theme.muted)
                 }
-                x_idea_git::Diff::Text { hunks, truncated } => {
-                    render_git_text_diff(hunks, *truncated, theme)
-                }
+                x_idea_git::Diff::Text { hunks, truncated } => match diff_mode {
+                    GitDiffMode::SideBySide => {
+                        render_git_side_by_side_diff(hunks, *truncated, active_diff_index, theme)
+                    }
+                    GitDiffMode::Unified => {
+                        render_git_text_diff(hunks, *truncated, active_diff_index, theme)
+                    }
+                },
             },
         };
         div()
             .flex()
             .flex_col()
-            .flex_1()
+            .size_full()
             .min_w(px(0.))
             .min_h(px(0.))
             .overflow_hidden()
             .bg(rgb(theme.editor))
-            .child(header)
+            .child(toolbar)
+            .when_some(revision_header, |pane, header| pane.child(header))
             .child(content)
             .into_any_element()
-    }
-
-    fn render_bottom_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = self.theme();
-        let tools = [
-            BottomTool::Problems,
-            BottomTool::Build,
-            BottomTool::Terminal,
-        ];
-        div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .h(px(30.))
-            .flex_none()
-            .px_2()
-            .bg(rgb(theme.background))
-            .border_t_1()
-            .border_color(rgb(theme.border))
-            .children(tools.into_iter().map(|tool| {
-                let selected = self.bottom_tool == Some(tool);
-                div()
-                    .id(format!("bottom-tool-{}", tool.label()))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .h(px(28.))
-                    .px_2()
-                    .text_size(px(12.))
-                    .text_color(rgb(if selected { theme.text } else { theme.muted }))
-                    .when(selected, |button| {
-                        button.border_b_2().border_color(rgb(theme.accent))
-                    })
-                    .hover(move |button| button.bg(rgb(theme.hover)))
-                    .cursor_pointer()
-                    .child(match tool {
-                        BottomTool::Problems => IconName::TriangleAlert,
-                        BottomTool::Build => IconName::Hammer,
-                        BottomTool::Terminal => IconName::Terminal,
-                        BottomTool::Git => IconName::GitBranch,
-                    })
-                    .child(tool.label())
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_bottom_tool(tool, cx)))
-            }))
     }
 
     fn render_status_bar(&self) -> impl IntoElement {
@@ -4426,26 +4772,7 @@ impl Workbench {
                     .flex_none()
                     .child(self.render_project_panel(cx)),
             )
-            .child(
-                gpui_kit::base::resizable_panel().child(
-                    div()
-                        .flex()
-                        .size_full()
-                        .overflow_hidden()
-                        .child(self.render_editor(cx))
-                        .child(right_tool_stripe(theme)),
-                ),
-            );
-        let main_content = div()
-            .flex()
-            .size_full()
-            .overflow_hidden()
-            .child(left_tool_stripe(
-                theme,
-                self.bottom_tool == Some(BottomTool::Git),
-                cx,
-            ))
-            .child(horizontal);
+            .child(gpui_kit::base::resizable_panel().child(self.render_editor(cx)));
         let vertical = gpui_kit::base::v_resizable("workbench-vertical")
             .on_resize({
                 let workbench = workbench.clone();
@@ -4465,7 +4792,7 @@ impl Workbench {
                     });
                 }
             })
-            .child(gpui_kit::base::resizable_panel().child(main_content))
+            .child(gpui_kit::base::resizable_panel().child(horizontal))
             .child(
                 gpui_kit::base::resizable_panel()
                     .visible(bottom_visible)
@@ -4475,6 +4802,21 @@ impl Workbench {
                     .flex_none()
                     .child(self.render_bottom_content(cx)),
             );
+        let workbench_body = div()
+            .flex()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_hidden()
+            .child(left_tool_stripe(theme, self.bottom_tool, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .overflow_hidden()
+                    .child(vertical),
+            )
+            .child(right_tool_stripe(theme));
 
         let root = div()
             .flex()
@@ -4492,8 +4834,7 @@ impl Workbench {
         let root = root.child(self.render_classic_menu(cx));
 
         let root = root
-            .child(div().flex_1().overflow_hidden().child(vertical))
-            .child(self.render_bottom_buttons(cx))
+            .child(workbench_body)
             .child(self.render_status_bar())
             .when(self.gear_menu_open, |root| {
                 root.child(self.render_gear_menu(cx))
@@ -4638,9 +4979,70 @@ fn stripe_icon(icon: IconName, active: bool, theme: WorkbenchTheme) -> Div {
         .child(icon)
 }
 
-fn left_tool_stripe(theme: WorkbenchTheme, git_active: bool, cx: &mut Context<Workbench>) -> Div {
-    let git_button = div()
-        .id("left-tool-git")
+fn git_small_icon_button(
+    id: impl Into<ElementId>,
+    icon: IconName,
+    active: bool,
+    theme: WorkbenchTheme,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(24.))
+        .h(px(24.))
+        .rounded(px(4.))
+        .cursor_pointer()
+        .text_color(rgb(if active { theme.accent } else { theme.text_dim }))
+        .when(active, |button| {
+            button
+                .bg(rgb(theme.accent_soft))
+                .border_1()
+                .border_color(rgb(theme.selected_border))
+        })
+        .hover(move |button| button.bg(rgb(theme.hover)))
+        .child(Icon::new(icon).small())
+}
+
+fn git_disabled_small_icon(icon: IconName, theme: WorkbenchTheme) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(24.))
+        .h(px(24.))
+        .rounded(px(4.))
+        .text_color(rgb(theme.disabled))
+        .child(Icon::new(icon).small())
+}
+
+fn git_diff_disabled_pill(label: &'static str, theme: WorkbenchTheme) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .h(px(22.))
+        .px_2()
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(theme.border))
+        .text_size(px(11.5))
+        .text_color(rgb(theme.disabled))
+        .child(label)
+        .child(Icon::new(IconName::ChevronDown).xsmall())
+}
+
+fn left_bottom_tool_button(
+    id: &'static str,
+    tool: BottomTool,
+    icon: IconName,
+    active: bool,
+    theme: WorkbenchTheme,
+    cx: &mut Context<Workbench>,
+) -> Stateful<Div> {
+    div()
+        .id(id)
         .flex()
         .items_center()
         .justify_center()
@@ -4648,33 +5050,72 @@ fn left_tool_stripe(theme: WorkbenchTheme, git_active: bool, cx: &mut Context<Wo
         .h(px(32.))
         .rounded(px(6.))
         .cursor_pointer()
-        .text_color(rgb(if git_active { theme.text } else { theme.muted }))
+        .text_color(rgb(if active { theme.text } else { theme.muted }))
         .hover(move |button| button.bg(rgb(theme.hover)))
-        .when(git_active, |button| {
+        .when(active, |button| {
             button
                 .bg(rgb(theme.hover))
                 .border_l_2()
                 .border_color(rgb(theme.accent))
         })
-        .child(IconName::GitBranch)
-        .on_click(cx.listener(|this, _, _, cx| this.toggle_bottom_tool(BottomTool::Git, cx)));
+        .child(icon)
+        .on_click(cx.listener(move |this, _, _, cx| this.toggle_bottom_tool(tool, cx)))
+}
+
+fn left_tool_stripe(
+    theme: WorkbenchTheme,
+    active_bottom: Option<BottomTool>,
+    cx: &mut Context<Workbench>,
+) -> Div {
     div()
         .flex()
         .flex_col()
         .items_center()
         .gap_1()
         .w(px(44.))
+        .h_full()
         .flex_none()
         .pt_1()
+        .pb_2()
         .bg(rgb(theme.background))
         .border_r_1()
         .border_color(rgb(theme.border))
         .child(stripe_icon(IconName::Folder, true, theme))
         .child(stripe_icon(IconName::ListTree, false, theme))
-        .child(stripe_icon(IconName::Hammer, false, theme))
+        .child(stripe_icon(IconName::Ellipsis, false, theme))
         .child(div().flex_1())
-        .child(git_button)
-        .pb_2()
+        .child(left_bottom_tool_button(
+            "left-tool-build",
+            BottomTool::Build,
+            IconName::Hammer,
+            active_bottom == Some(BottomTool::Build),
+            theme,
+            cx,
+        ))
+        .child(left_bottom_tool_button(
+            "left-tool-terminal",
+            BottomTool::Terminal,
+            IconName::Terminal,
+            active_bottom == Some(BottomTool::Terminal),
+            theme,
+            cx,
+        ))
+        .child(left_bottom_tool_button(
+            "left-tool-problems",
+            BottomTool::Problems,
+            IconName::TriangleAlert,
+            active_bottom == Some(BottomTool::Problems),
+            theme,
+            cx,
+        ))
+        .child(left_bottom_tool_button(
+            "left-tool-git",
+            BottomTool::Git,
+            IconName::GitBranch,
+            active_bottom == Some(BottomTool::Git),
+            theme,
+            cx,
+        ))
 }
 
 fn right_tool_stripe(theme: WorkbenchTheme) -> Div {
@@ -4684,12 +5125,14 @@ fn right_tool_stripe(theme: WorkbenchTheme) -> Div {
         .items_center()
         .gap_1()
         .w(px(44.))
+        .h_full()
         .flex_none()
         .pt_1()
         .bg(rgb(theme.background))
         .border_l_1()
         .border_color(rgb(theme.border))
         .child(stripe_icon(IconName::Bell, false, theme))
+        .child(stripe_icon(IconName::Database, false, theme))
         .child(stripe_icon(IconName::Package, false, theme))
 }
 
@@ -5177,28 +5620,6 @@ fn git_selection_for(entry: &x_idea_git::StatusEntry) -> GitSelection {
     }
 }
 
-fn git_change_letter(change: &x_idea_git::ChangeKind) -> &'static str {
-    match change {
-        x_idea_git::ChangeKind::Added => "A",
-        x_idea_git::ChangeKind::Modified => "M",
-        x_idea_git::ChangeKind::Deleted => "D",
-        x_idea_git::ChangeKind::Renamed => "R",
-        x_idea_git::ChangeKind::Copied => "C",
-        x_idea_git::ChangeKind::TypeChanged => "T",
-        x_idea_git::ChangeKind::Conflict => "U",
-        x_idea_git::ChangeKind::Other => "?",
-    }
-}
-
-fn git_change_color(entry: &x_idea_git::StatusEntry, theme: WorkbenchTheme) -> u32 {
-    match &entry.change {
-        x_idea_git::ChangeKind::Added => theme.diff_added_text,
-        x_idea_git::ChangeKind::Deleted => theme.error,
-        x_idea_git::ChangeKind::Conflict => theme.warning,
-        _ => theme.accent,
-    }
-}
-
 fn git_relative_label(path: &Path) -> String {
     path.to_string_lossy()
         .replace('\\', "/")
@@ -5236,12 +5657,392 @@ fn git_error_text(error: &x_idea_git::Error) -> String {
     }
 }
 
+fn git_entry_text_color(entry: &x_idea_git::StatusEntry, theme: WorkbenchTheme) -> u32 {
+    if entry.group == x_idea_git::StatusGroup::Untracked {
+        return theme.git_untracked;
+    }
+    if entry.group == x_idea_git::StatusGroup::Conflict {
+        return theme.error;
+    }
+    match &entry.change {
+        x_idea_git::ChangeKind::Added => theme.diff_added_text,
+        x_idea_git::ChangeKind::Deleted => theme.muted,
+        x_idea_git::ChangeKind::Conflict => theme.error,
+        _ => theme.accent,
+    }
+}
+
+fn git_head_revision_label(head: Option<&x_idea_git::Head>) -> String {
+    match head {
+        Some(x_idea_git::Head::Attached { object, .. })
+        | Some(x_idea_git::Head::Detached { object }) => object.clone(),
+        Some(x_idea_git::Head::Unborn { .. }) => "HEAD (空仓库)".to_owned(),
+        None => "HEAD".to_owned(),
+    }
+}
+
+fn git_side_by_side_headers(
+    selection: &GitSelection,
+    head: Option<&x_idea_git::Head>,
+) -> (String, String) {
+    let current_path = git_relative_label(&selection.path);
+    let orig_path = selection
+        .orig_path
+        .as_deref()
+        .map(git_relative_label)
+        .unwrap_or_else(|| current_path.clone());
+    match selection.base {
+        x_idea_git::DiffBase::HeadToIndex => (
+            format!("{} · {orig_path}", git_head_revision_label(head)),
+            format!("Index (已暂存) · {current_path}"),
+        ),
+        x_idea_git::DiffBase::IndexToWorktree => (
+            format!("Index (暂存区) · {orig_path}"),
+            format!("Your version · {current_path}"),
+        ),
+        x_idea_git::DiffBase::HeadToWorktree => {
+            let left = if selection.group == x_idea_git::StatusGroup::Untracked {
+                "空基线 (未跟踪)".to_owned()
+            } else {
+                format!("{} · {orig_path}", git_head_revision_label(head))
+            };
+            (left, format!("Your version · {current_path}"))
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SideBySideCell {
+    line: Option<u32>,
+    text: String,
+    kind: x_idea_git::DiffLineKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SideBySideRow {
+    HunkHeader(String),
+    Line {
+        left: Option<SideBySideCell>,
+        right: Option<SideBySideCell>,
+        change_block: Option<usize>,
+    },
+    Meta(String),
+}
+
+fn count_diff_changes(hunks: &[x_idea_git::DiffHunk]) -> usize {
+    let mut blocks = 0usize;
+    for hunk in hunks {
+        let mut in_change = false;
+        for line in &hunk.lines {
+            match line.kind {
+                x_idea_git::DiffLineKind::Added | x_idea_git::DiffLineKind::Removed => {
+                    if !in_change {
+                        blocks += 1;
+                        in_change = true;
+                    }
+                }
+                x_idea_git::DiffLineKind::Context | x_idea_git::DiffLineKind::Meta => {
+                    in_change = false;
+                }
+            }
+        }
+    }
+    blocks
+}
+
+fn step_diff_index(current: usize, total: usize, delta: isize) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    let current = (current % total) as isize;
+    let total_i = total as isize;
+    (((current + delta) % total_i) + total_i) as usize % total
+}
+
+fn build_side_by_side_rows(hunks: &[x_idea_git::DiffHunk]) -> Vec<SideBySideRow> {
+    let mut rows = Vec::new();
+    let mut change_block_index = 0usize;
+    for hunk in hunks {
+        rows.push(SideBySideRow::HunkHeader(format!(
+            "@@ -{},{} +{},{} @@",
+            hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
+        )));
+        let lines = &hunk.lines;
+        let mut i = 0;
+        while i < lines.len() {
+            match lines[i].kind {
+                x_idea_git::DiffLineKind::Context => {
+                    let line = &lines[i];
+                    rows.push(SideBySideRow::Line {
+                        left: Some(SideBySideCell {
+                            line: line.old_line,
+                            text: line.text.clone(),
+                            kind: x_idea_git::DiffLineKind::Context,
+                        }),
+                        right: Some(SideBySideCell {
+                            line: line.new_line,
+                            text: line.text.clone(),
+                            kind: x_idea_git::DiffLineKind::Context,
+                        }),
+                        change_block: None,
+                    });
+                    i += 1;
+                }
+                x_idea_git::DiffLineKind::Meta => {
+                    rows.push(SideBySideRow::Meta(lines[i].text.clone()));
+                    i += 1;
+                }
+                x_idea_git::DiffLineKind::Removed | x_idea_git::DiffLineKind::Added => {
+                    let block_id = change_block_index;
+                    change_block_index += 1;
+                    let mut removed = Vec::new();
+                    let mut added = Vec::new();
+                    while i < lines.len()
+                        && matches!(
+                            lines[i].kind,
+                            x_idea_git::DiffLineKind::Removed | x_idea_git::DiffLineKind::Added
+                        )
+                    {
+                        match lines[i].kind {
+                            x_idea_git::DiffLineKind::Removed => {
+                                removed.push(SideBySideCell {
+                                    line: lines[i].old_line,
+                                    text: lines[i].text.clone(),
+                                    kind: x_idea_git::DiffLineKind::Removed,
+                                });
+                            }
+                            x_idea_git::DiffLineKind::Added => {
+                                added.push(SideBySideCell {
+                                    line: lines[i].new_line,
+                                    text: lines[i].text.clone(),
+                                    kind: x_idea_git::DiffLineKind::Added,
+                                });
+                            }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    let count = removed.len().max(added.len());
+                    for idx in 0..count {
+                        rows.push(SideBySideRow::Line {
+                            left: removed.get(idx).cloned(),
+                            right: added.get(idx).cloned(),
+                            change_block: Some(block_id),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    rows
+}
+
+fn render_git_side_by_side_diff(
+    hunks: &[x_idea_git::DiffHunk],
+    truncated: bool,
+    active_diff_index: usize,
+    theme: WorkbenchTheme,
+) -> AnyElement {
+    let mut elements = Vec::new();
+    if truncated {
+        elements.push(
+            div()
+                .px_3()
+                .py_1()
+                .bg(rgb(theme.raised))
+                .text_color(rgb(theme.warning))
+                .child("Diff 过大，已截断显示")
+                .into_any_element(),
+        );
+    }
+    for row in build_side_by_side_rows(hunks) {
+        match row {
+            SideBySideRow::HunkHeader(header) => {
+                elements.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .h(px(22.))
+                        .px_2()
+                        .bg(rgb(theme.raised))
+                        .border_t_1()
+                        .border_b_1()
+                        .border_color(rgb(theme.border))
+                        .text_size(px(11.))
+                        .text_color(rgb(theme.muted))
+                        .child(header)
+                        .into_any_element(),
+                );
+            }
+            SideBySideRow::Meta(text) => {
+                elements.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .h(px(20.))
+                        .px_3()
+                        .bg(rgb(theme.raised))
+                        .text_size(px(11.))
+                        .text_color(rgb(theme.muted))
+                        .child(text)
+                        .into_any_element(),
+                );
+            }
+            SideBySideRow::Line {
+                left,
+                right,
+                change_block,
+            } => {
+                let is_active = change_block == Some(active_diff_index);
+                let (left_bg, left_fg, left_num, left_text) = match left {
+                    Some(cell) => {
+                        let (bg, fg) = match cell.kind {
+                            x_idea_git::DiffLineKind::Removed => {
+                                (Some(theme.diff_removed_bg), theme.diff_removed_text)
+                            }
+                            _ => (None, theme.text),
+                        };
+                        (
+                            bg,
+                            fg,
+                            cell.line.map(|n| n.to_string()).unwrap_or_default(),
+                            cell.text,
+                        )
+                    }
+                    None => (
+                        Some(theme.raised),
+                        theme.muted,
+                        String::new(),
+                        String::new(),
+                    ),
+                };
+                let (right_bg, right_fg, right_num, right_text) = match right {
+                    Some(cell) => {
+                        let (bg, fg) = match cell.kind {
+                            x_idea_git::DiffLineKind::Added => {
+                                (Some(theme.diff_added_bg), theme.diff_added_text)
+                            }
+                            _ => (None, theme.text),
+                        };
+                        (
+                            bg,
+                            fg,
+                            cell.line.map(|n| n.to_string()).unwrap_or_default(),
+                            cell.text,
+                        )
+                    }
+                    None => (
+                        Some(theme.raised),
+                        theme.muted,
+                        String::new(),
+                        String::new(),
+                    ),
+                };
+                elements.push(
+                    div()
+                        .flex()
+                        .items_stretch()
+                        .min_h(px(21.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .items_center()
+                                .px_2()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .when_some(left_bg, |pane, bg| pane.bg(rgb(bg)))
+                                .text_color(rgb(left_fg))
+                                .child(left_text),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .w(px(77.))
+                                .flex_none()
+                                .bg(rgb(if is_active {
+                                    theme.accent_soft
+                                } else {
+                                    theme.background
+                                }))
+                                .border_l_1()
+                                .border_r_1()
+                                .border_color(rgb(if is_active {
+                                    theme.accent
+                                } else {
+                                    theme.border
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .justify_end()
+                                        .w(px(38.))
+                                        .pr_2()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(if is_active {
+                                            theme.accent
+                                        } else {
+                                            theme.muted
+                                        }))
+                                        .child(left_num),
+                                )
+                                .child(div().w(px(1.)).h_full().bg(rgb(theme.border)))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .justify_end()
+                                        .w(px(38.))
+                                        .pr_2()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(if is_active {
+                                            theme.accent
+                                        } else {
+                                            theme.muted
+                                        }))
+                                        .child(right_num),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .items_center()
+                                .px_2()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .when_some(right_bg, |pane, bg| pane.bg(rgb(bg)))
+                                .text_color(rgb(right_fg))
+                                .child(right_text),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+    }
+    div()
+        .id("git-diff-side-by-side-scroll")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.))
+        .overflow_scroll()
+        .font_family("Menlo")
+        .text_size(px(12.))
+        .children(elements)
+        .into_any_element()
+}
+
 fn render_git_text_diff(
     hunks: &[x_idea_git::DiffHunk],
     truncated: bool,
+    active_diff_index: usize,
     theme: WorkbenchTheme,
 ) -> AnyElement {
     let mut rows = Vec::new();
+    let mut block_index = 0usize;
     if truncated {
         rows.push(
             div()
@@ -5268,7 +6069,23 @@ fn render_git_text_diff(
                 ))
                 .into_any_element(),
         );
+        let mut in_change = false;
+        let mut current_block = None;
         for line in &hunk.lines {
+            match line.kind {
+                x_idea_git::DiffLineKind::Added | x_idea_git::DiffLineKind::Removed => {
+                    if !in_change {
+                        current_block = Some(block_index);
+                        block_index += 1;
+                        in_change = true;
+                    }
+                }
+                _ => {
+                    in_change = false;
+                    current_block = None;
+                }
+            }
+            let is_active = current_block == Some(active_diff_index);
             let (background, foreground, marker) = match &line.kind {
                 x_idea_git::DiffLineKind::Context => (None, theme.text, " "),
                 x_idea_git::DiffLineKind::Added => {
@@ -5292,6 +6109,9 @@ fn render_git_text_diff(
                     .flex()
                     .items_start()
                     .min_h(px(22.))
+                    .when(is_active, |row| {
+                        row.border_l_2().border_color(rgb(theme.accent))
+                    })
                     .when_some(background, |row, background| row.bg(rgb(background)))
                     .child(
                         div()
@@ -5364,8 +6184,10 @@ fn branch_label(result: Result<x_idea_git::Head, x_idea_git::Error>) -> Option<S
 #[cfg(test)]
 mod git_panel_tests {
     use super::{
-        GitDiffView, GitPanelState, GitSelection, file_breadcrumb, git_diff_base_label,
-        git_group_label, git_group_order, git_selection_for, same_git_metadata,
+        GitDiffMode, GitDiffView, GitPanelState, GitSelection, SideBySideRow,
+        build_side_by_side_rows, count_diff_changes, file_breadcrumb, git_diff_base_label,
+        git_group_label, git_group_order, git_selection_for, git_side_by_side_headers,
+        same_git_metadata, step_diff_index,
     };
     use std::path::{Path, PathBuf};
 
@@ -5476,6 +6298,105 @@ mod git_panel_tests {
         assert!(breadcrumb.contains("main.rs"));
         assert!(!breadcrumb.contains("master"));
         assert!(!breadcrumb.contains("files"));
+    }
+
+    #[test]
+    fn side_by_side_diff_pairs_removed_and_added_lines_and_counts_blocks() {
+        let hunks = vec![x_idea_git::DiffHunk {
+            id: "h1".to_owned(),
+            old_start: 10,
+            new_start: 10,
+            old_lines: 3,
+            new_lines: 4,
+            lines: vec![
+                x_idea_git::DiffLine {
+                    kind: x_idea_git::DiffLineKind::Context,
+                    old_line: Some(10),
+                    new_line: Some(10),
+                    text: "unchanged".to_owned(),
+                },
+                x_idea_git::DiffLine {
+                    kind: x_idea_git::DiffLineKind::Removed,
+                    old_line: Some(11),
+                    new_line: None,
+                    text: "old".to_owned(),
+                },
+                x_idea_git::DiffLine {
+                    kind: x_idea_git::DiffLineKind::Added,
+                    old_line: None,
+                    new_line: Some(11),
+                    text: "new1".to_owned(),
+                },
+                x_idea_git::DiffLine {
+                    kind: x_idea_git::DiffLineKind::Added,
+                    old_line: None,
+                    new_line: Some(12),
+                    text: "new2".to_owned(),
+                },
+                x_idea_git::DiffLine {
+                    kind: x_idea_git::DiffLineKind::Context,
+                    old_line: Some(12),
+                    new_line: Some(13),
+                    text: "tail".to_owned(),
+                },
+            ],
+        }];
+        assert_eq!(count_diff_changes(&hunks), 1);
+        let rows = build_side_by_side_rows(&hunks);
+        assert_eq!(rows.len(), 5); // header + 1 ctx + 2 paired change rows + 1 ctx
+        match &rows[2] {
+            SideBySideRow::Line {
+                left: Some(left),
+                right: Some(right),
+                change_block: Some(0),
+            } => {
+                assert_eq!(left.text, "old");
+                assert_eq!(right.text, "new1");
+            }
+            other => panic!("unexpected paired row: {other:?}"),
+        }
+        match &rows[3] {
+            SideBySideRow::Line {
+                left: None,
+                right: Some(right),
+                change_block: Some(0),
+            } => {
+                assert_eq!(right.text, "new2");
+            }
+            other => panic!("unexpected trailing added row: {other:?}"),
+        }
+        assert_eq!(step_diff_index(0, 3, -1), 2);
+        assert_eq!(step_diff_index(2, 3, 1), 0);
+        assert_eq!(GitDiffMode::default(), GitDiffMode::SideBySide);
+        assert_eq!(GitDiffMode::SideBySide.toggled(), GitDiffMode::Unified);
+    }
+
+    #[test]
+    fn side_by_side_headers_describe_baseline_and_working_version() {
+        let head = x_idea_git::Head::Attached {
+            reference: "refs/heads/main".to_owned(),
+            object: "6675539f7c75d793b8801de1a730d3822dde6ae9".to_owned(),
+        };
+        let worktree_selection = GitSelection {
+            path: PathBuf::from(".gitignore"),
+            orig_path: None,
+            group: x_idea_git::StatusGroup::Worktree,
+            base: x_idea_git::DiffBase::IndexToWorktree,
+        };
+        let (left, right) = git_side_by_side_headers(&worktree_selection, Some(&head));
+        assert!(left.contains("Index"));
+        assert!(right.contains("Your version"));
+
+        let staged_selection = GitSelection {
+            path: PathBuf::from("new.rs"),
+            orig_path: Some(PathBuf::from("old.rs")),
+            group: x_idea_git::StatusGroup::ExternallyStaged,
+            base: x_idea_git::DiffBase::HeadToIndex,
+        };
+        let (left, right) = git_side_by_side_headers(&staged_selection, Some(&head));
+        assert!(left.contains("6675539f7c75d793"));
+        assert!(left.contains("old.rs"));
+        assert!(right.contains("new.rs"));
     }
 }
 
